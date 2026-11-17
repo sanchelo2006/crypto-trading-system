@@ -595,3 +595,44 @@ def _fmt(v: Optional[float]) -> str:
     if v is None or (isinstance(v, float) and math.isnan(v)):
         return "N/A"
     return f"{v:.4f}"
+
+def compute_stop_take(direction: str, entry_price: float,
+                      side_spec: Dict, atr: Any) -> tuple:
+    """
+    Единый расчёт SL/TP для бэктеста и живой торговли.
+    Приоритет — ATR-множители; если ATR недоступен — проценты из спеки.
+    Здесь НАМЕРЕННО нет никаких дополнительных ограничений:
+    одинаковые данные на входе должны давать одинаковые уровни на выходе.
+    """
+    entry = float(entry_price)
+    atr_ok = (
+        atr is not None
+        and not (isinstance(atr, float) and math.isnan(atr))
+        and atr > 0
+    )
+
+    stop_dist = None
+    take_dist = None
+
+    if atr_ok and side_spec.get("stop_loss_atr_mult") is not None:
+        try:
+            stop_dist = float(side_spec["stop_loss_atr_mult"]) * float(atr)
+        except (TypeError, ValueError):
+            stop_dist = None
+
+    if atr_ok and side_spec.get("take_profit_atr_mult") is not None:
+        try:
+            take_dist = float(side_spec["take_profit_atr_mult"]) * float(atr)
+        except (TypeError, ValueError):
+            take_dist = None
+
+    if stop_dist is None:
+        stop_dist = entry * float(side_spec.get("stop_loss_pct", 2.0)) / 100.0
+
+    if take_dist is None:
+        tp_list = side_spec.get("take_profit_pct", [3.0]) or [3.0]
+        take_dist = entry * float(tp_list[0]) / 100.0
+
+    if direction == "long":
+        return entry - stop_dist, entry + take_dist
+    return entry + stop_dist, entry - take_dist

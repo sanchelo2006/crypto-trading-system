@@ -309,6 +309,8 @@ logs_page = None
 status_label = None
 symbol_list_container = None
 main_container = None
+theme_btn = None
+dark_mode = None
 
 def check_updates():
     process_queues()
@@ -347,6 +349,36 @@ def update_status():
             active.append(f"{sym}: {st.get('current_action','')}")
 
     label.set_text("\n".join(active) if active else "Auto mode is not running")
+
+def _current_theme_dark() -> bool:
+    """Returns True if the dark theme is enabled in settings."""
+    if app_settings is None:
+        return False
+    return bool(app_settings.get("theme_dark", False))
+
+
+def update_theme_button():
+    """Updates the theme toggle icon to match the current theme."""
+    if theme_btn is None:
+        return
+    icon = "light_mode" if _current_theme_dark() else "dark_mode"
+    theme_btn.props(f"icon={icon}")
+    theme_btn.update()
+
+
+def toggle_theme():
+    """Switches light/dark theme and saves the choice to settings.json."""
+    if dark_mode is None:
+        return
+    now_dark = not _current_theme_dark()
+    if now_dark:
+        dark_mode.enable()
+    else:
+        dark_mode.disable()
+    if app_settings is not None:
+        app_settings.update({"theme_dark": now_dark})
+        app_settings.save()
+    update_theme_button()
 
 def create_app():
     # ================================================================
@@ -472,18 +504,46 @@ def create_app():
         @media (min-width: 769px) {
             /* Nothing is changed on desktop */
         }
+
+        /* --- Theme-aware custom elements (light/dark) --- */
+        :root {
+            --sidebar-btn-color: #111111;
+        }
+        .body--dark {
+            --sidebar-btn-color: #ffffff;
+        }
+        .app-sidebar {
+            background-color: #eeeeee;
+        }
+        .body--dark .app-sidebar {
+            background-color: #1e1e1e;
+        }
     </style>
     ''')
     app_context.reset_pages()
     global main_container, summary_page, journal_page, chat_page
     global settings_page, backtest_page, auto_trading_page, statistics_page, logs_page, status_label, symbol_list_container  # CHANGED
+    global theme_btn, dark_mode
 
     with ui.row().classes('bg-dark text-white p-4 w-full items-center justify-between'):
         ui.label('📊 Crypto Trading System').classes('text-2xl font-bold')
         status_label = ui.label('Auto mode is not running').classes('text-sm')
 
+    # --- Theme: apply the saved value and create the floating toggle ---
+    dark_mode = ui.dark_mode()
+    if app_settings and app_settings.get("theme_dark", False):
+        dark_mode.enable()
+    else:
+        dark_mode.disable()
+    theme_btn = ui.button(icon='dark_mode', on_click=toggle_theme)
+    theme_btn.props('flat round dense color=grey-8')
+    theme_btn.classes('text-white')
+    theme_btn.style('position: fixed; bottom: 16px; right: 16px; z-index: 1000;')
+    theme_btn.tooltip('Switch light/dark theme')
+    update_theme_button()
+
     with ui.row().classes('w-full items-stretch min-h-screen mobile-sidebar-wrapper'):
-        with ui.column().classes('w-64 bg-grey-2 p-4 gap-2 mobile-sidebar').style('max-height: 100vh; overflow-y: auto;'):
+        with ui.column().classes('w-64 p-4 gap-2 mobile-sidebar app-sidebar').style('max-height: 100vh; overflow-y: auto;'):
             symbol_list_container = ui.column().classes('w-full gap-1')
             render_sidebar_buttons()
 
@@ -611,8 +671,10 @@ def render_sidebar_buttons():
 
         for btn_text, page_name in buttons_config:
             btn = ui.button(btn_text, on_click=lambda p=page_name: switch_page(p))
-            btn.classes('bg-transparent text-dark text-left')
-            btn.style('width: 100%; text-align: left; color: black !important;')
+            btn.classes('text-left')
+            btn.style('width: 100%; text-align: left; '
+                      'color: var(--sidebar-btn-color) !important; '
+                      'background: transparent !important;')
 
         ui.separator()
         ui.label('💰 Coins').classes('text-h6')
@@ -633,8 +695,10 @@ def render_sidebar_buttons():
             cm = current_memory.get(sym)
             closed = "🔒" if cm.is_day_closed() else ""
             btn = ui.button(f'{icon}{closed} {sym}', on_click=lambda s=sym: switch_page(s))
-            btn.classes('bg-transparent text-dark text-left')
-            btn.style('width: 100%; text-align: left; color: black !important;')
+            btn.classes('text-left')
+            btn.style('width: 100%; text-align: left; '
+                      'color: var(--sidebar-btn-color) !important; '
+                      'background: transparent !important;')
 
 def switch_page(page_name: str, open_archive_tab: bool = False):
     # CHANGED: auto trading page added

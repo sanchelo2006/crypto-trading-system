@@ -33,6 +33,7 @@ from strategy_spec import (
     validate_strategy_spec,
     explain_conditions,
     default_strategy_spec,
+    compute_stop_take,
 )
 
 logger = logging.getLogger(__name__)
@@ -533,45 +534,8 @@ class BacktestEngine:
         entry = float(row["close"])
 
         atr = row.get("atr_14")
-        atr_valid = (
-            atr is not None
-            and not (isinstance(atr, float) and math.isnan(atr))
-            and atr > 0
-        )
-
-        sl_atr_mult = side_spec.get("stop_loss_atr_mult")
-        tp_atr_mult = side_spec.get("take_profit_atr_mult")
-
-        stop_dist = None
-        take_dist = None
-
-        # Priority — ATR stops (normalize behavior across the whole price range).
-        if atr_valid and sl_atr_mult is not None:
-            try:
-                stop_dist = float(sl_atr_mult) * float(atr)
-            except Exception:
-                stop_dist = None
-        if atr_valid and tp_atr_mult is not None:
-            try:
-                take_dist = float(tp_atr_mult) * float(atr)
-            except Exception:
-                take_dist = None
-
-        # Fallback — fixed percentages.
-        if stop_dist is None:
-            sl_pct = float(side_spec.get("stop_loss_pct", 2.0)) / 100.0
-            stop_dist = entry * sl_pct
-        if take_dist is None:
-            tp_list = side_spec.get("take_profit_pct", [3.0]) or [3.0]
-            tp_pct = float(tp_list[0]) / 100.0
-            take_dist = entry * tp_pct
-
-        if direction == "long":
-            stop = entry - stop_dist
-            take = entry + take_dist
-        else:
-            stop = entry + stop_dist
-            take = entry - take_dist
+        atr = row.get("atr_14")
+        stop, take = compute_stop_take(direction, entry, side_spec, atr)
 
         snapshot = {}
         for k in SNAPSHOT_KEYS:

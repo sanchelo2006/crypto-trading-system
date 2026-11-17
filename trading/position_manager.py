@@ -7,6 +7,7 @@ import logging
 import math
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
+from strategy_spec import compute_stop_take
 
 from trading.executor import BybitExecutor
 
@@ -731,74 +732,23 @@ class PositionManager:
         indicators: Dict,
     ) -> Tuple[float, float]:
         """
-        Computes TP and SL for a new position.
-        Priority — ATR stops (as in backtest).
-        Prices are rounded to the instrument tickSize: otherwise Bybit will reject
-        set_trading_stop, and the position will remain unprotected.
+        SL/TP считаются ТОЙ ЖЕ функцией, что и в бэктесте,
+        от ATR(14) 15m последней закрытой свечи.
+        Единственное отличие — округление до tickSize: без него
+        биржа отклонит set_trading_stop и позиция останется без защиты.
         """
-        # Use 4H ATR if available (swing strategies),
-        # otherwise standard 15m ATR
-        atr = indicators.get("atr_14_4h") or indicators.get("atr_14", 0)
-        atr_valid = (
-            atr is not None
-            and not (isinstance(atr, float) and math.isnan(atr))
-            and atr > 0
+        stop, take = compute_stop_take(
+            direction=direction,
+            entry_price=entry,
+            side_spec=side_spec,
+            atr=indicators.get("atr_14"),
         )
 
-        sl_atr_mult = side_spec.get("stop_loss_atr_mult")
-        tp_atr_mult = side_spec.get("take_profit_atr_mult")
-
-        stop_dist = None
-        take_dist = None
-        if atr_valid and sl_atr_mult is not None:
-            try:
-                stop_dist = float(sl_atr_mult) * float(atr)
-            except (TypeError, ValueError):
-                stop_dist = None
-        if atr_valid and tp_atr_mult is not None:
-            try:
-                take_dist = float(tp_atr_mult) * float(atr)
-            except (TypeError, ValueError):
-                take_dist = None
-
-        # Fallback — fixed percentages
-        if stop_dist is None:
-            sl_pct = float(side_spec.get("stop_loss_pct", 2.0)) / 100.0
-            stop_dist = entry * sl_pct
-
-        # Fallback — if ATR did not produce a value, take percentages from spec.
-        if take_dist is None:
-            tp_list = side_spec.get("take_profit_pct", [3.0]) or [3.0]
-            tp_pct = float(tp_list[0]) / 100.0
-            take_dist = entry * tp_pct
-
-        # stop/take computation ALWAYS runs — regardless of whether
-        # take_dist came from ATR or from percentages.
-        if direction == "long":
-            stop = entry - stop_dist
-            take = entry + take_dist
-        else:
-            stop = entry + stop_dist
-            take = entry - take_dist
-
-        # PROTECTION: limit SL and TP to reasonable percentages of entry.
-        # ATR can be abnormally inflated due to outliers in OHLCV (especially on testnet),
-        # and then SL/TP fly 10-20x further than normal. Better to have
-        # a conservative stop than to get -16% on one trade.
-        MAX_STOP_PCT = 2.5    # stop no further than 2.5% from entry
-        MAX_TAKE_PCT = 10.0   # take no further than 10% from entry
-        if direction == "long":
-            stop = max(stop, entry * (1 - MAX_STOP_PCT / 100.0))
-            take = min(take, entry * (1 + MAX_TAKE_PCT / 100.0))
-        else:
-            stop = min(stop, entry * (1 + MAX_STOP_PCT / 100.0))
-            take = max(take, entry * (1 - MAX_TAKE_PCT / 100.0))
-
-        # Round to the instrument tickSize.
         success, info = self.executor.get_instrument_info(self.symbol)
         if success and info:
             tick = info.get("tickSize")
             if tick:
                 stop = self.executor.round_price(stop, tick)
                 take = self.executor.round_price(take, tick)
+
         return stop, take

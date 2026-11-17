@@ -37,6 +37,7 @@ DEFAULT_SETTINGS = {
 
     # Interface
     "timezone_offset_hours": 0,
+    "theme_dark": False,
 
     # News
     "news_sources_enabled": [],
