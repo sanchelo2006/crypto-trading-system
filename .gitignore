@@ -36,6 +36,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 help.txt
+check.py
 
 # === Результаты оптимизации ===
 optimization/results/

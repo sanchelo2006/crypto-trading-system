@@ -552,9 +552,38 @@ class PositionManager:
             logger.error(f"[{self.symbol}] Failed to close position: {result}")
             return False, result
 
-        # 4. Compute PnL
+        # 4. Learn the ACTUAL fill of the closing order.
+        #    current_price is only an ESTIMATE: for a soft exit it is the
+        #    candle close, for a manual close it is the ticker fetched BEFORE
+        #    the order. The real market fill differs by slippage. The journal,
+        #    statistics and risk limits must use the real price — exactly as
+        #    open_position() already does for the entry.
         entry_price = position["entry_price"]
         exit_price = current_price if current_price else entry_price
+        exit_price_source = "estimate"
+
+        order_id = result.get("orderId")
+        if order_id:
+            success_o, order_info = self.executor.get_order_info(self.symbol, order_id)
+            if success_o and order_info:
+                try:
+                    avg_price = float(order_info.get("avgPrice", 0) or 0)
+                    filled_qty = float(order_info.get("cumExecQty", 0) or 0)
+                except (TypeError, ValueError):
+                    avg_price = 0.0
+                    filled_qty = 0.0
+                if avg_price > 0:
+                    exit_price = avg_price
+                    exit_price_source = "fill"
+                if filled_qty > 0:
+                    qty = filled_qty
+
+        if exit_price_source != "fill":
+            logger.warning(
+                f"[{self.symbol}] Actual exit fill unavailable for "
+                f"{position['position_id']}; PnL uses the estimated price "
+                f"{exit_price:.4f}."
+            )
 
         if direction == "long":
             pnl_pct = (exit_price - entry_price) / entry_price * 100
@@ -573,6 +602,7 @@ class PositionManager:
             "direction": direction,
             "entry_price": entry_price,
             "exit_price": exit_price,
+            "exit_price_source": exit_price_source,
             "qty": qty,
             "result_pct": round(pnl_pct, 2),
             "exit_reason": reason,
@@ -592,7 +622,8 @@ class PositionManager:
         self.positions = [p for p in self.positions if p["position_id"] != position["position_id"]]
 
         logger.info(
-            f"[{self.symbol}] Position closed: {direction.upper()} {qty} @ {exit_price:.4f}, "
+            f"[{self.symbol}] Position closed: {direction.upper()} {qty} "
+            f"@ {exit_price:.4f} ({exit_price_source}), "
             f"PnL={pnl_pct:+.2f}%, reason={reason}"
         )
         return True, trade

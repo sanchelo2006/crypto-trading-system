@@ -100,9 +100,10 @@ AUTO_TRADING_ENABLED = os.getenv("AUTO_TRADING_ENABLED", "true").lower() == "tru
 # --- Backtest: slippage model ---
 # Applied "against the trade":
 #   entry at open: long pays more, short sells cheaper;
-#   exit at SL/TP: exit price is shifted toward a loss.
-# Soft exits (time_stop, level_failure, trend_loss, macd_flip,
-# end_of_period) are executed at the already observed close price
-# and are not subject to slippage.
+#   exit by SL/TP AND by soft exits (time_stop, level_failure, trend_loss,
+#   macd_flip): the exit price is shifted toward a loss.
+# All of these are MARKET orders in the live trader, so all pay taker slippage.
+# end_of_period is the only exception: an artificial close at the end of the
+# backtest window, with no live analog.
 # 0.05% is roughly the average taker slippage on Bybit linear perpetuals.
 BACKTEST_SLIPPAGE_PCT = float(os.getenv("BACKTEST_SLIPPAGE_PCT", "0.05"))

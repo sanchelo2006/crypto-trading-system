@@ -174,34 +174,65 @@ class BacktestOptimizer:
 
     def _evaluate_spec_on_splits(
         self, *, spec, rules, splits, full_df, symbol,
-        initial_capital, commission_pct
+        initial_capital, commission_pct,
+        only_last_train: bool = True,
     ) -> Dict:
-        """Evaluates spec on all TRAIN/TEST windows."""
+        """
+        Evaluates spec on all TRAIN/TEST windows.
+
+        PERFORMANCE
+        -----------
+        TRAIN is aggregated ONLY from the last window
+        (_aggregate_fold_results), and window robustness uses ONLY
+        test_result. TRAIN for folds 1..N-1 was therefore simulated and
+        discarded. With only_last_train=True those simulations are skipped:
+        metrics are identical, ~2.2x less work with 3 folds.
+
+        Skipped folds carry an empty, safe payload so any consumer doing
+        .get('stats', {}) / .get('trades', []) keeps working.
+        Set only_last_train=False to restore the previous behaviour.
+        """
+        if not splits:
+            return {'error': 'No TRAIN/TEST windows to evaluate.'}
+
         fold_results = []
+        total_folds = len(splits)
+
         for fold_index, split in enumerate(splits, start=1):
-            train_df = full_df[
+            train_mask = (
                 (full_df['timestamp'] >= split['train_start']) &
                 (full_df['timestamp'] < split['train_end'])
-            ].copy()
+            )
             test_df = full_df[
                 (full_df['timestamp'] >= split['test_start']) &
                 (full_df['timestamp'] <= split['test_end'])
             ].copy()
 
-            if len(train_df) < 60 or len(test_df) < 60:
+            train_len = int(train_mask.sum())
+            if train_len < 60 or len(test_df) < 60:
                 return {'error': (
                     f'Not enough candles in window {fold_index}: '
-                    f'TRAIN={len(train_df)}, TEST={len(test_df)}.'
+                    f'TRAIN={train_len}, TEST={len(test_df)}.'
                 )}
 
-            train_result = self.engine.run_on_dataframe(
-                df=train_df, symbol=symbol, strategy_spec=spec,
-                initial_capital=initial_capital, commission_pct=commission_pct,
-                rules_text=rules,
-                start_date=split['train_start'], end_date=split['train_end'],
-            )
-            if 'error' in train_result:
-                return {'error': f'TRAIN, window {fold_index}: {train_result["error"]}'}
+            need_train = (not only_last_train) or (fold_index == total_folds)
+
+            if need_train:
+                train_df = full_df[train_mask].copy()
+                train_result = self.engine.run_on_dataframe(
+                    df=train_df, symbol=symbol, strategy_spec=spec,
+                    initial_capital=initial_capital, commission_pct=commission_pct,
+                    rules_text=rules,
+                    start_date=split['train_start'], end_date=split['train_end'],
+                )
+                if 'error' in train_result:
+                    return {'error': f'TRAIN, window {fold_index}: {train_result["error"]}'}
+            else:
+                train_result = {
+                    'stats': {},
+                    'trades': [],
+                    'skipped_unused_train': True,
+                }
 
             test_result = self.engine.run_on_dataframe(
                 df=test_df, symbol=symbol, strategy_spec=spec,

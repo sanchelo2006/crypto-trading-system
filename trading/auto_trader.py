@@ -31,8 +31,8 @@ from trading.signal_detector import SignalDetector
 from trading.position_manager import PositionManager
 from trading.risk_manager import RiskManager
 from trading.trade_logger import TradeLogger
-from strategy_spec import evaluate_conditions
 from ui.auto_mode import AutoModeState
+from strategy_spec import evaluate_conditions, ensure_engine_defaults
 
 logger = logging.getLogger(__name__)
 
@@ -47,10 +47,10 @@ MAX_POSITIONS_PER_SYMBOL = 1
 # never stop trading automatically.
 NETWORK_RETRY_LIMIT = 60
 
-# Defaults for auto-sanitize strategy_spec.
-# Applied only if the field is MISSING or None.
-DEFAULT_TRAILING_ATR_MULT = 2.0        # ATR multiplier for trailing stop
-DEFAULT_MAX_HOLD_CANDLES = 48          # 48 × 15m = 12 hours
+# strategy_spec defaults are NOT defined here.
+# Single source of truth: strategy_spec.ensure_engine_defaults(), also used
+# by coin initialization and by the optimizer. Live-only defaults made live
+# exits differ from the exits measured in the backtest.
 
 # Maximum gap between saving and loading risk_controls.
 # If the application was stopped longer than this, the state is reset:
@@ -58,12 +58,18 @@ DEFAULT_MAX_HOLD_CANDLES = 48          # 48 × 15m = 12 hours
 # is no longer a streak. 24 hours = 96 candles of 15m.
 RISK_CONTROLS_MAX_STALENESS_HOURS = 24
 
-# Minimum interval between full candle history reloads.
-# The auto-trading cycle runs more often (every 15 sec) for fast position
-# monitoring, but a full 15m+1h history download on every iteration hits
-# Bybit rate limits. Data updates by candles (15m), so reloading them more
-# often than every few minutes makes no sense.
-DATA_FETCH_MIN_INTERVAL_SEC = 240  # 4 minutes
+# Candle history is reloaded ONCE PER CLOSED CANDLE, not on a wall-clock timer.
+#
+# Why not a fixed interval: with a 240 sec timer a candle that closed at 12:00
+# was only seen at 12:00..12:04, so the entry went in up to 4 minutes after the
+# open of the next candle. The backtest enters exactly at that open, so live
+# entries (and breakeven / trailing / soft exits) diverged from the backtest.
+#
+# Now the fetch is triggered by the candle boundary: fresh data appears a few
+# seconds after the close, and between boundaries the cache is used.
+# This is also ~4x fewer API requests than the old 4-minute timer.
+CANDLE_FETCH_DELAY_SEC = 5        # let Bybit publish the closed candle
+CANDLE_INTERVAL_MINUTES = 15      # strategy timeframe
 
 
 def is_auto_trading_running(symbol: Optional[str] = None) -> bool:
@@ -259,6 +265,12 @@ class AutoTraderSymbol:
         self._consecutive_losses = 0
         self._recent_loss_flags: List[int] = []
         self._cooldown_remaining = 0  # how many candles remain paused
+
+        # Open time (unix seconds) of the candle where a position was closed.
+        # The backtest does not look for entries on the exit candle
+        # (_simulate does `continue` after closing), so live must skip it too.
+        self._last_exit_candle_ts: Optional[float] = None
+
         
         # --- HEARTBEAT for UI ---
         self.last_iteration_utc: Optional[datetime] = None
@@ -318,10 +330,8 @@ class AutoTraderSymbol:
             )
             return False
 
-        # Sanitize strategy_spec: fill missing fields in management with safe
-        # defaults (max_hold_candles, and if no management at all — trailing_atr_mult).
-        # Done BEFORE starting the loop so live trading immediately works
-        # with the full spec.
+        # Normalize strategy_spec with the shared engine defaults
+        # (strategy_spec.ensure_engine_defaults) before the loop starts.
         try:
             self._sanitize_strategy_spec()
         except Exception:
@@ -498,120 +508,75 @@ class AutoTraderSymbol:
 
         return True
 
+    @staticmethod
+    def _spec_default_diff(before: Dict, after: Dict) -> List[str]:
+        """
+        Lists the fields that ensure_engine_defaults actually filled in.
+        Only the blocks it is allowed to touch are compared:
+        management, ATR multipliers and risk_controls.
+        """
+        paths: List[str] = []
+        for side in ("long", "short"):
+            b_side = before.get(side) if isinstance(before.get(side), dict) else {}
+            a_side = after.get(side) if isinstance(after.get(side), dict) else {}
+            b_mgmt = b_side.get("management") if isinstance(b_side.get("management"), dict) else {}
+            a_mgmt = a_side.get("management") if isinstance(a_side.get("management"), dict) else {}
+            for key, value in a_mgmt.items():
+                if b_mgmt.get(key) != value:
+                    paths.append(f"{side}.management.{key}")
+            for key in ("stop_loss_atr_mult", "take_profit_atr_mult"):
+                if b_side.get(key) != a_side.get(key):
+                    paths.append(f"{side}.{key}")
+        if before.get("risk_controls") != after.get("risk_controls"):
+            paths.append("risk_controls")
+        return paths
+
     def _sanitize_strategy_spec(self) -> bool:
         """
-        Fills strategy_spec with safe defaults before starting trading.
+        Normalizes strategy_spec before trading starts using the SAME defaults
+        as the rest of the system: strategy_spec.ensure_engine_defaults().
 
-        What we fix (only if the field is MISSING or None):
-          - management.max_hold_candles → DEFAULT_MAX_HOLD_CANDLES
-            Protection against stuck trades. Does not depend on the coin,
-            depends on the timeframe (15m × 48 = 12 hours).
+        Why no custom defaults here: initialization and the optimizer build the
+        spec through ensure_engine_defaults. When the live trader invented its
+        own values (max_hold_candles=48, trailing_atr_mult=2.0), live exits
+        differed from the exits measured in the backtest.
 
-          - management.trailing_atr_mult → DEFAULT_TRAILING_ATR_MULT
-            ONLY if management has no other management mechanism
-            (breakeven / exit_on_*). If the model consciously chose
-            move_to_breakeven_at_tp_pct (HYPEUSDT case) — we do not force
-            trailing, that's its decision.
-
-        Does NOT overwrite existing values. Does NOT touch other fields.
+        ensure_engine_defaults only FILLS missing/None fields and is idempotent,
+        so a spec produced by INIT or by the optimizer is left untouched.
 
         Returns:
-            True if spec was changed and saved.
-            False if no changes were needed.
+            True if the spec was changed and saved, False otherwise.
         """
         try:
             cm = self.memory.get(self.symbol)
             state = cm.get_state() or {}
             spec = state.get("strategy_spec")
-
             if not isinstance(spec, dict):
                 return False
 
-            changed_fields: List[str] = []
-
-            for side_key in ("long", "short"):
-                side = spec.get(side_key)
-                if not isinstance(side, dict):
-                    continue
-
-                mgmt = side.get("management")
-                if not isinstance(mgmt, dict):
-                    mgmt = {}
-                    side["management"] = mgmt
-
-                # --- 1. max_hold_candles: add ALWAYS if not set ---
-                # This is protection against stuck trades, not strategy.
-                # Lives regardless of the coin.
-                #
-                # IMPORTANT: remember if time-stop was set CONSCIOUSLY
-                # (before sanitization). If the strategy itself set
-                # max_hold_candles — that's already an exit mechanism, and
-                # forcing trailing on top of it would break swing strategies
-                # where trailing kills trades on pullbacks.
-                had_explicit_max_hold = mgmt.get("max_hold_candles") is not None
-
-                if mgmt.get("max_hold_candles") is None:
-                    mgmt["max_hold_candles"] = DEFAULT_MAX_HOLD_CANDLES
-                    changed_fields.append(
-                        f"{side_key}.management.max_hold_candles"
-                    )
-
-                # --- 2. trailing_atr_mult: only if there's no other ---
-                #     management mechanism ---
-                # Consciously set max_hold_candles counts as an exit
-                # mechanism — in this case we do not force trailing.
-                has_any_management = had_explicit_max_hold or any(
-                    mgmt.get(key) not in (None, False, 0)
-                    for key in (
-                        "move_to_breakeven_at_tp_pct",
-                        "trailing_atr_mult",
-                        "breakeven_offset_pct",
-                        "exit_on_level_failure",
-                        "exit_on_trend_loss",
-                        "exit_on_macd_flip",
-                    )
-                )
-
-                if (
-                    not has_any_management
-                    and mgmt.get("trailing_atr_mult") is None
-                ):
-                    mgmt["trailing_atr_mult"] = DEFAULT_TRAILING_ATR_MULT
-                    changed_fields.append(
-                        f"{side_key}.management.trailing_atr_mult"
-                    )
-
-                if (
-                    not has_any_management
-                    and mgmt.get("trailing_atr_mult") is None
-                ):
-                    mgmt["trailing_atr_mult"] = DEFAULT_TRAILING_ATR_MULT
-                    changed_fields.append(
-                        f"{side_key}.management.trailing_atr_mult"
-                    )
-
+            normalized = ensure_engine_defaults(spec)
+            changed_fields = self._spec_default_diff(spec, normalized)
             if not changed_fields:
                 return False
 
-            cm.update_state({"strategy_spec": spec})
+            cm.update_state({"strategy_spec": normalized})
             cm.save()
 
             logger.info(
-                f"[{self.symbol}] strategy_spec filled: "
+                f"[{self.symbol}] strategy_spec normalized: "
                 f"{', '.join(changed_fields)}"
             )
             self._log_event(
                 "SPEC_SANITIZED",
-                f"strategy_spec filled with defaults: "
+                f"strategy_spec filled with engine defaults: "
                 f"{', '.join(changed_fields)}",
             )
             self._notify(
-                f"[{self.symbol}] Defaults added to strategy_spec: "
+                f"[{self.symbol}] Engine defaults added to strategy_spec: "
                 f"{', '.join(changed_fields)}",
                 "warning",
             )
             return True
-
         except Exception:
             logger.exception(
                 f"[{self.symbol}] Error sanitizing strategy_spec"
@@ -627,16 +592,11 @@ class AutoTraderSymbol:
 
         self.status_message = "Monitoring market..."
 
-        # 1. Load fresh candles and indicators — NO MORE OFTEN THAN EVERY N SECONDS.
-        #    Between loads we use the cache. This is critical: a full history
-        #    download = ~10-12 requests, and if done every 15 sec, Bybit
-        #    responds with 10006 (rate limit).
+        # 1. Load candles when a NEW candle has closed (CANDLE_FETCH_DELAY_SEC).
+        #    Between boundaries the cache is used: a full history download on
+        #    every 15-sec iteration would hit Bybit rate limits (10006).
         now_utc = datetime.now(timezone.utc)
-        should_fetch = (
-            self._last_data_fetch_utc is None
-            or (now_utc - self._last_data_fetch_utc).total_seconds()
-               >= DATA_FETCH_MIN_INTERVAL_SEC
-        )
+        should_fetch = self._needs_fresh_candles(now_utc)
 
         if should_fetch:
             indicators, candle_time, prev_indicators = self._fetch_indicators()
@@ -725,13 +685,77 @@ class AutoTraderSymbol:
             self._trigger_optimization()
             return
 
-        # 6. Process signals only on a new closed candle.
-        #    CANDLE events are no longer written to events: they duplicated
-        #    SIGNAL_CHECK on every candle and polluted the log.
         if candle_time != self.last_processed_candle_time:
             self.last_processed_candle_time = candle_time
             self.candles_processed += 1
+
+            # The backtest never opens a position on the candle where an exit
+            # happened. Live must skip that candle too, otherwise it produces
+            # trades the backtest never made.
+            if (
+                self._last_exit_candle_ts is not None
+                and self._ts_seconds(candle_time) == self._last_exit_candle_ts
+            ):
+                self._log_event(
+                    "SIGNAL_CHECK",
+                    "Position was closed on this candle — no new entry until "
+                    "the next candle (same as the backtest).",
+                )
+                return
+
             self._process_signals(indicators, prev_indicators)
+
+    @staticmethod
+    def _ts_seconds(value) -> Optional[float]:
+        """
+        Unix seconds for datetime / pandas.Timestamp / ISO string.
+        Candle timestamps come from different sources, so they are compared
+        in one common form.
+        """
+        if value is None:
+            return None
+        if isinstance(value, str):
+            try:
+                value = datetime.fromisoformat(value)
+            except ValueError:
+                return None
+        try:
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            return value.timestamp()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _candle_open_from_unix(ts_seconds: float) -> float:
+        """Open time (unix seconds) of the 15m candle containing this moment."""
+        step = CANDLE_INTERVAL_MINUTES * 60
+        return float(int(ts_seconds) // step * step)
+
+    @staticmethod
+    def _candle_boundary(now_utc: datetime) -> datetime:
+        """Open time of the currently FORMING 15m candle (floor to 15 min)."""
+        return now_utc.replace(
+            minute=(now_utc.minute // CANDLE_INTERVAL_MINUTES) * CANDLE_INTERVAL_MINUTES,
+            second=0,
+            microsecond=0,
+        )
+
+    def _needs_fresh_candles(self, now_utc: datetime) -> bool:
+        """
+        True when the cache does not yet hold the last CLOSED candle.
+
+        Bybit kline timestamps are candle OPEN times, so the last closed candle
+        opened one interval before the current boundary. If the exchange has not
+        published it yet, the cache stays behind and the next iteration (15 sec
+        later) tries again — no signal is lost.
+        """
+        boundary = self._candle_boundary(now_utc)
+        if (now_utc - boundary).total_seconds() < CANDLE_FETCH_DELAY_SEC:
+            return False
+        expected = boundary - timedelta(minutes=CANDLE_INTERVAL_MINUTES)
+        cached = self._ts_seconds(self._cached_candle_time)
+        return cached is None or cached != expected.timestamp()    
     
     # ----------------------------------------------------------------
     # Indicators
@@ -896,6 +920,24 @@ class AutoTraderSymbol:
             return True
 
         return False
+
+    def _activate_cooldown(self, controls: Dict) -> None:
+        """
+        Starts the pause after a loss streak, counting candles exactly like
+        the backtest.
+
+        The engine sets cooldown_until_index = exit_candle + pause and skips
+        candles while index < cooldown_until_index, i.e. pause - 1 candles.
+        Live decrements the counter on every new candle BEFORE looking for a
+        signal, so it must start at pause - 1 to skip the same number.
+        With pause = 1 neither path skips a candle.
+        """
+        pause = int(controls.get("pause_candles_after_losses", 0) or 0)
+        self._cooldown_remaining = max(0, pause - 1)
+        self._log_event(
+            "COOLDOWN_ACTIVATED",
+            f"Activated pause for {self._cooldown_remaining} candles",
+        )
 
     def _log_signal_diagnostics(
         self,
@@ -1083,62 +1125,12 @@ class AutoTraderSymbol:
             )
             return
         
-        # Determine entry mode: limit (maker) or market (taker)
-        use_limit_entry = self._should_use_limit_entry(indicators)
-
-        if use_limit_entry:
-            # LIMIT ENTRY (maker, low fee)
-            success, order_id_or_err, limit_price = (
-                self.position_manager.open_position_limit(
-                    direction=direction,
-                    qty=qty,
-                    side_spec=side_spec,
-                    entry_reasons=reasons,
-                    indicators=indicators,
-                    entry_candle_ts=self.last_candle_time,
-                    price_offset_ticks=0,
-                    timeout_seconds=900,  # 15 minutes
-                )
-            )
-            if success:
-                # Save order for monitoring
-                self._pending_limit_orders.append({
-                    "order_id": order_id_or_err,
-                    "direction": direction,
-                    "qty": qty,
-                    "price": float(limit_price),
-                    "side_spec": side_spec,
-                    "reasons": reasons,
-                    "indicators": dict(indicators),
-                    "candle_ts": self.last_candle_time,
-                    "placed_at": datetime.now(timezone.utc),
-                })
-                candle_group = (
-                    str(self.last_candle_time)
-                    if self.last_candle_time is not None
-                    else None
-                )
-                self._log_event(
-                    "OPEN",
-                    f"Limit order placed: {direction.upper()} {qty} "
-                    f"@ {limit_price} (Post-Only)",
-                    group=candle_group,
-                )
-                self._save_state()
-                return
-            else:
-                # Limit entry failed — fallback to market
-                self._log_event(
-                    "WARNING",
-                    f"Limit entry failed ({order_id_or_err}). "
-                    f"Switching to market.",
-                )
-                success, current_price = self.executor.get_ticker_price(self.symbol)
-                if not success or current_price is None:
-                    self._log_event("ERROR", f"Failed to get price: {current_price}")
-                    return
-
-        # MARKET ENTRY (taker, as before)
+        # MARKET ENTRY ONLY.
+        # The backtest fills at the open of the next candle and charges taker
+        # commission on both sides. A Post-Only limit order changes both the
+        # fill price and the SET of executed trades: on a breakout the price
+        # runs away, the order is not filled within 15 min and the trade is
+        # skipped - while the backtest counted it.
         success, err = self.position_manager.open_position(
             direction=direction,
             qty=qty,
@@ -1201,29 +1193,6 @@ class AutoTraderSymbol:
                 self._log_event("INSUFFICIENT_BALANCE", "Insufficient funds to open position")
                 self.stop(close_positions=False, reason="insufficient_balance")
 
-    def _should_use_limit_entry(self, indicators: Dict) -> bool:
-        """
-        Determines whether to use limit entry (maker).
-
-        Limit entry is used when:
-        1. Strategy does not require immediate entry (swing, not scalping).
-        2. Volatility is not extreme (otherwise the order will not fill).
-
-        For swing strategies on 4H — always limit.
-        For scalping on 15m — market.
-        """
-        # If the spec specifies a 4h or higher timeframe — limit entry
-        # Determine by ATR magnitude: on 4H ATR is significantly larger
-        atr = indicators.get("atr_14")
-        close = indicators.get("close")
-        if atr and close and close > 0:
-            atr_pct = (atr / close) * 100
-            # On 15m ATR is usually < 0.5%, on 4H > 1%
-            if atr_pct > 0.8:
-                return True
-
-        # Default — market entry (safer)
-        return False
     
     # ----------------------------------------------------------------
     # Position monitoring
@@ -1260,6 +1229,9 @@ class AutoTraderSymbol:
         Checks the status of limit orders:
         - Filled → finalize position opening
         - Timeout → cancel order, skip signal
+        Legacy orders only: new entries are market. An order left over from an
+        older run must still be resolved (filled / cancelled / timeout),
+        otherwise it would hang in the state file forever.
         """
         if not self._pending_limit_orders:
             return
@@ -1564,9 +1536,15 @@ class AutoTraderSymbol:
                 f"[{reason or 'n/a'}]",
             )
         else:
+            # SL was NOT moved. The exchange reason must reach the log:
+            # 10001 (wrong side of price), tickSize rejections, etc.
+            # Previously direction.UPPER() raised AttributeError here and
+            # hid the real error behind a generic "Error managing position".
             self._log_event(
                 "ERROR",
-                f"Failed to update SL ({direction.UPPER()}): {err}",
+                f"Failed to update SL ({direction.upper()}): {err}. "
+                f"Attempted SL={new_sl:.4f}, keeping {current_sl:.4f}. "
+                f"Will retry on the next candle.",
             )
 
     def _close_by_soft_exit(self, position: Dict, reason: str, exit_price: float):
@@ -1593,6 +1571,9 @@ class AutoTraderSymbol:
             )
             return
 
+        # A soft exit is evaluated on the CLOSED candle -> that IS the exit candle.
+        self._last_exit_candle_ts = self._ts_seconds(self.last_candle_time)
+
         trade = result
         position_value = trade["qty"] * trade["entry_price"]
         self.risk_manager.record_closed_trade(
@@ -1617,11 +1598,7 @@ class AutoTraderSymbol:
         if window > 0 and len(self._recent_loss_flags) > window:
             self._recent_loss_flags = self._recent_loss_flags[-window:]
         if self._should_pause_after_loss(pnl_pct, controls):
-            self._cooldown_remaining = controls["pause_candles_after_losses"]
-            self._log_event(
-                "COOLDOWN_ACTIVATED",
-                f"Activated pause for {self._cooldown_remaining} candles",
-            )
+            self._activate_cooldown(controls)
 
         self._save_state()
 
@@ -1701,6 +1678,8 @@ class AutoTraderSymbol:
         exit_price = None
         order_id = None
 
+        exit_fill_ts = None  # exchange fill time of the closing trade
+
         # 1) Find a matching record in Closed-PnL
         success, closed = self.executor.get_closed_pnl(self.symbol, limit=20)
         if success and closed:
@@ -1743,6 +1722,7 @@ class AutoTraderSymbol:
 
             if best is not None:
                 latest = best[1]
+                exit_fill_ts = best[0]
                 try:
                     pnl_usdt = float(latest.get("closedPnl", 0) or 0)
                     exit_price = float(latest.get("avgExitPrice", 0) or 0) or None
@@ -1764,6 +1744,14 @@ class AutoTraderSymbol:
         if exit_price is None:
             ok, current_price = self.executor.get_ticker_price(self.symbol)
             exit_price = current_price if ok and current_price else entry_price
+
+        # Candle where the exit actually happened. Detection can lag (grace
+        # period, 15-sec polling), so the exchange fill time is used when known.
+        self._last_exit_candle_ts = (
+            self._candle_open_from_unix(exit_fill_ts)
+            if exit_fill_ts
+            else self._ts_seconds(self.last_candle_time)
+        )
 
         position_value = qty * entry_price
 
@@ -1827,11 +1815,7 @@ class AutoTraderSymbol:
             self._recent_loss_flags = self._recent_loss_flags[-window:]
 
         if self._should_pause_after_loss(pnl_pct, controls):
-            self._cooldown_remaining = controls["pause_candles_after_losses"]
-            self._log_event(
-                "COOLDOWN_ACTIVATED",
-                f"Activated pause for {self._cooldown_remaining} candles",
-            )
+            self._activate_cooldown(controls)
 
         # 8) Remove from local state and synchronously save to disk.
         #    Important: first persist the REMOVAL, then log CLOSE.
@@ -2025,6 +2009,11 @@ class AutoTraderSymbol:
             trade["position_value_usdt"] = round(position_value, 2)
             trade["pnl_usdt"] = round(position_value * (trade["result_pct"] / 100.0), 2)
             self.trade_logger.log_trade(trade)
+
+        # A forced/manual close is also an exit: the backtest does not open a
+        # new position on the candle where a trade was closed.
+        if trades:
+            self._last_exit_candle_ts = self._ts_seconds(self.last_candle_time)
 
         self._save_state()
         self._log_event(

@@ -434,7 +434,8 @@ class BacktestEngine:
                 entry_row = dict(row)
                 entry_row["close"] = entry_fill
                 position = self._open_position(
-                    direction, entry_row, pending_entry["side_spec"]
+                    direction, entry_row, pending_entry["side_spec"],
+                    signal_row=pending_entry.get("signal_row"),
                 )
                 position["entry_reasons"] = pending_entry["reasons"]
                 pending_entry = None
@@ -442,13 +443,14 @@ class BacktestEngine:
             # --- Manage open position ---
             if position is not None:
                 position["bars_held"] = position.get("bars_held", 0) + 1
-                self._apply_position_management(position, row)
+                
 
                 exit_price, reason = self._check_exit(position, row)
                 if exit_price is not None:
-                    # Slippage is applied to SL/TP. Soft exits
-                    # (_check_exit returns time_stop / level_failure /
-                    # trend_loss / macd_flip) go at close and are not shifted.
+                    # Slippage is applied to EVERY market exit: SL/TP and soft
+                    # exits (time_stop / level_failure / trend_loss / macd_flip).
+                    # In live they are all market orders, so the model must
+                    # charge the same cost. end_of_period is not shifted.
                     exit_price = self._apply_slippage_to_exit(
                         exit_price, reason, position["direction"], eps
                     )
@@ -479,8 +481,12 @@ class BacktestEngine:
 
                     continue
 
-            # While a position is open — do not look for new signals.
+            # While a position is open — manage it and do not look for new signals.
             if position is not None:
+                # Management uses the CLOSED candle, so the new SL becomes
+                # active only from the NEXT candle — exactly like the live
+                # trader, which sends set_trading_stop after the close.
+                self._apply_position_management(position, row)
                 continue
 
             # Pause after a loss streak: do not look for new entries.
@@ -499,6 +505,9 @@ class BacktestEngine:
                     "direction": "long",
                     "side_spec": long_spec,
                     "reasons": explain_conditions(matched_long, row, prev),
+                    # Indicators of the SIGNAL candle: at the open of the next
+                    # candle only these are known (no lookahead).
+                    "signal_row": row,
                 }
                 continue
 
@@ -509,6 +518,7 @@ class BacktestEngine:
                     "direction": "short",
                     "side_spec": short_spec,
                     "reasons": explain_conditions(matched_short, row, prev),
+                    "signal_row": row,
                 }
                 continue
 
@@ -530,16 +540,29 @@ class BacktestEngine:
         return trades, equity, capital
 
     @staticmethod
-    def _open_position(direction: str, row: Dict, side_spec: Dict) -> Dict:
-        entry = float(row["close"])
+    def _open_position(direction: str, row: Dict, side_spec: Dict,
+                       signal_row: Optional[Dict] = None) -> Dict:
+        """
+        Opens a position.
 
-        atr = row.get("atr_14")
-        atr = row.get("atr_14")
+        row        — the ENTRY candle: its close is replaced by the fill price,
+                     its timestamp becomes entry_time.
+        signal_row — the SIGNAL candle the entry conditions fired on.
+                     ATR for SL/TP and the indicator snapshot are taken from
+                     it: at the open of the next candle the entry candle does
+                     not exist yet. This is exactly what the live trader does —
+                     it sizes stops from the last CLOSED candle.
+                     Without signal_row the old behaviour is kept.
+        """
+        entry = float(row["close"])
+        ctx = signal_row if signal_row is not None else row
+
+        atr = ctx.get("atr_14")
         stop, take = compute_stop_take(direction, entry, side_spec, atr)
 
         snapshot = {}
         for k in SNAPSHOT_KEYS:
-            v = row.get(k)
+            v = ctx.get(k)
             if v is not None and not (isinstance(v, float) and math.isnan(v)):
                 snapshot[k] = round(float(v), 6)
 
@@ -586,6 +609,8 @@ class BacktestEngine:
         - trailing_atr_mult: ATR trailing stop (SL follows the price).
         """
         mgmt = pos.get("management", {}) or {}
+
+        old_sl = pos["stop_loss"]
 
         # --- 1. Move SL to breakeven ---
         trigger = mgmt.get("move_to_breakeven_at_tp_pct")
@@ -641,6 +666,19 @@ class BacktestEngine:
                     new_sl = float(close) + trail_mult * float(atr)
                     if new_sl < pos["stop_loss"]:
                         pos["stop_loss"] = new_sl
+
+        # --- 3. SL must stay on the correct side of the price ---
+        # The live trader skips such an update: Bybit rejects a stop-loss
+        # above the market for a long (ErrCode 10001). Typical case: the
+        # candle touched the breakeven trigger with its high but closed
+        # BELOW the entry — breakeven would sit above the price and give
+        # a fictitious exit on the next candle. Keep the previous SL.
+        close_price = row.get("close")
+        if close_price is not None:
+            if pos["direction"] == "long" and pos["stop_loss"] >= float(close_price):
+                pos["stop_loss"] = old_sl
+            elif pos["direction"] == "short" and pos["stop_loss"] <= float(close_price):
+                pos["stop_loss"] = old_sl
 
     @staticmethod
     def _check_exit(pos: Dict, row: Dict):
@@ -730,14 +768,25 @@ class BacktestEngine:
         eps: float,
     ) -> float:
         """
-        Shifts the exit price towards the loss for SL/TP.
+        Shifts the exit price towards the loss for every MARKET exit.
 
-        For soft exits (time_stop, level_failure, trend_loss, macd_flip)
-        and end_of_period returns the price unchanged: in the live trader
-        they are executed by a market order at the already observed close
-        price, not at a level.
+        In the live trader all of these are market orders and pay taker
+        slippage against the trade:
+          - stop_loss / take_profit: conditional market orders on the exchange;
+          - time_stop / level_failure / trend_loss / macd_flip: reduce-only
+            market sent right after the candle close, so the real fill differs
+            from the observed close (PositionManager.close_position reads the
+            actual avgPrice).
+
+        end_of_period is the only exception: it is an artificial close at the
+        end of the backtest window and has no live analog.
         """
-        if eps <= 0 or reason not in ("stop_loss", "take_profit"):
+        if eps <= 0:
+            return price
+        if reason not in (
+            "stop_loss", "take_profit",
+            "time_stop", "level_failure", "trend_loss", "macd_flip",
+        ):
             return price
         if direction == "long":
             return price * (1.0 - eps)
