@@ -29,82 +29,51 @@ class OptimizerDataUtils:
         end_date: datetime,
     ) -> Dict:
         """
-        Downloads the full historical period once and calculates indicators
-        once. All optimization iterations then use only slices of this
-        DataFrame via engine.run_on_dataframe(), without repeated API requests.
+        Loads the period from LOCAL backtest_data CSV files and computes
+        indicators once. All iterations then work on slices of this frame.
+
+        No API download: optimization must be reproducible and fast.
+        If the local history does not cover the period, returns
+        {'error': 'OHLCV not enough - download first! ...'}.
         """
+        from data_loader import load_backtest_candles, LocalDataError
+
         logger.info(
-            f'[{symbol}] One-time download of historical candles for optimization: '
+            f'[{symbol}] Loading local historical candles for optimization: '
             f'{start_date} → {end_date}'
         )
-
-        cache_dir = config.DATA_DIR / 'ohlcv_cache'
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_file = cache_dir / (
-            f"{symbol}_15_{start_date.strftime('%Y%m%d')}_"
-            f"{end_date.strftime('%Y%m%d')}.parquet"
-        )
-
-        # Cache is used only for fully completed periods.
-        cache_usable = end_date.date() < datetime.now(datetime.now().astimezone().tzinfo).date()
-
-        df = None
-        if cache_usable and cache_file.exists():
-            try:
-                df = pd.read_parquet(cache_file)
-                df['timestamp'] = pd.to_datetime(df['timestamp'], utc=True)
-                logger.info(f'[{symbol}] Candles taken from disk cache: {cache_file.name}')
-            except Exception:
-                df = None
-
-        if df is None or df.empty:
-            df = self.engine.fetcher.fetch_ohlcv(
-                symbol=symbol, interval='15',
-                start_date=start_date, end_date=end_date, category=category,
-            )
-            if cache_usable and df is not None and not df.empty:
-                try:
-                    df.to_parquet(cache_file, index=False)
-                except Exception:
-                    pass
-
-        if df is None or df.empty:
-            return {
-                'error': f'Failed to load 15m candles for {symbol}.'
-            }
+        try:
+            df, meta = load_backtest_candles(symbol, start_date, end_date)
+        except LocalDataError as exc:
+            logger.warning("[%s] %s", symbol, exc)
+            return {'error': str(exc)}
 
         if len(df) < 150:
             return {
                 'error': (
                     f'Not enough candles for optimization: {len(df)}. '
-                    'At least 150 candles are needed.'
+                    f'At least 150 candles are needed.'
                 )
             }
 
         try:
             logger.info(
                 f'[{symbol}] Candles loaded: {len(df)}. '
-                'One-time indicator calculation...'
+                f'One-time indicator calculation...'
             )
-
             prepared_df = self.engine._build_indicator_frame(df)
-
             logger.info(
                 f'[{symbol}] Historical data preparation completed. '
-                f'Rows: {len(prepared_df)}. '
-                'Further iterations will work without loading candles.'
+                f'Rows: {len(prepared_df)}.'
             )
-
             return {
                 'df': prepared_df,
                 'candles_count': len(prepared_df),
+                'data_meta': meta,
             }
-
         except Exception as e:
             logger.exception(f'[{symbol}] Error preparing indicators')
-            return {
-                'error': f'Error calculating indicators: {e}'
-            }
+            return {'error': f'Error calculating indicators: {e}'}
 
     @staticmethod
     def make_splits(

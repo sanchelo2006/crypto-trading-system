@@ -28,7 +28,7 @@ from strategy_spec import (
 )
 
 from optimization.optimizer_data_utils import OptimizerDataUtils
-from optimization.optimizer_scoring import OptimizerScoring
+from optimization.optimizer_scoring import OptimizerScoring, MIN_ACCEPT_T_STAT
 from optimization.optimizer_robustness import (
     OptimizerRobustness,
     ROBUST_MIN_PROFITABLE_WINDOWS_RATIO,
@@ -38,21 +38,33 @@ from optimization.optimizer_robustness import (
     ROBUST_MAX_WORST_WINDOW_RETURN_PCT,
     ROBUST_MIN_STABILITY_SCORE,
 )
-from optimization.optimizer_mutations import OptimizerMutations, LOCAL_SEARCH_MUTATIONS
+from optimization.optimizer_mutations import (
+    OptimizerMutations, LOCAL_SEARCH_MUTATIONS, LOCAL_SEARCH_MIN_TRAIN_TRADES,
+)
 from optimization.optimizer_summary import OptimizerSummary
 from optimization.optimizer_holdout import OptimizerHoldout
 from optimization.optimization_report import OptimizationReport
+from optimization.split_cache import SplitFrameCache, payload_of
+from optimization.benchmark import evaluate_a6_benchmark
+from optimization.optimizer_anchor import SearchAnchor
+from optimization.optimizer_diff import (
+    spec_diff, budget_violation, MAX_CHANGES_PER_ITERATION,
+)
+from optimization.optimizer_feedback import build_search_gradient, change_lists
 
 logger = logging.getLogger(__name__)
 
 MIN_ACCEPT_TEST_TRADES = 10
 PROGRAM_MUTATION_ATTEMPTS = 20
 BLOCK_FRAGILE_BEST_CANDIDATE = True
+LOCAL_SEARCH_MIN_TRAIN_PF = 0.90
 
 
 class BacktestOptimizer:
     def __init__(self, engine, ai_client, memory):
         self.engine = engine
+        self._split_cache = None
+        self.benchmark = None
         self.ai_client = ai_client
         self.memory = memory
 
@@ -175,55 +187,75 @@ class BacktestOptimizer:
     def _evaluate_spec_on_splits(
         self, *, spec, rules, splits, full_df, symbol,
         initial_capital, commission_pct,
-        only_last_train: bool = True,
+        only_first_train: bool = True,
     ) -> Dict:
         """
         Evaluates spec on all TRAIN/TEST windows.
 
-        PERFORMANCE
-        -----------
-        TRAIN is aggregated ONLY from the last window
-        (_aggregate_fold_results), and window robustness uses ONLY
-        test_result. TRAIN for folds 1..N-1 was therefore simulated and
-        discarded. With only_last_train=True those simulations are skipped:
-        metrics are identical, ~2.2x less work with 3 folds.
+        TRAIN is aggregated only from the FIRST window: its TRAIN ends
+        exactly where the first TEST begins, so it overlaps NO test window.
+        The last fold's TRAIN spans the whole period and contains 5 of 6
+        TEST windows — local search was tuning on TEST through it.
 
-        Skipped folds carry an empty, safe payload so any consumer doing
-        .get('stats', {}) / .get('trades', []) keeps working.
-        Set only_last_train=False to restore the previous behaviour.
+        PERF: slices + row dicts come from self._split_cache when it is
+        bound to this full_df, so they are built once per run.
         """
         if not splits:
             return {'error': 'No TRAIN/TEST windows to evaluate.'}
+
+        cache = self._split_cache
+        if cache is not None and not cache.matches(full_df):
+            cache = None
 
         fold_results = []
         total_folds = len(splits)
 
         for fold_index, split in enumerate(splits, start=1):
-            train_mask = (
-                (full_df['timestamp'] >= split['train_start']) &
-                (full_df['timestamp'] < split['train_end'])
-            )
-            test_df = full_df[
-                (full_df['timestamp'] >= split['test_start']) &
-                (full_df['timestamp'] <= split['test_end'])
-            ].copy()
+            if cache is not None:
+                test_df = cache.get(
+                    full_df, split['test_start'], split['test_end'],
+                    inclusive_end=True,
+                )
+            else:
+                test_df = full_df[
+                    (full_df['timestamp'] >= split['test_start']) &
+                    (full_df['timestamp'] <= split['test_end'])
+                ].copy()
 
-            train_len = int(train_mask.sum())
+            need_train = (not only_first_train) or (fold_index == 1)
+
+            if need_train:
+                if cache is not None:
+                    train_df = cache.get(
+                        full_df, split['train_start'], split['train_end'],
+                        inclusive_end=False,
+                    )
+                else:
+                    train_df = full_df[
+                        (full_df['timestamp'] >= split['train_start']) &
+                        (full_df['timestamp'] < split['train_end'])
+                    ].copy()
+                train_len = len(train_df)
+            else:
+                train_df = None
+                train_len = int((
+                    (full_df['timestamp'] >= split['train_start']) &
+                    (full_df['timestamp'] < split['train_end'])
+                ).sum())
+
             if train_len < 60 or len(test_df) < 60:
                 return {'error': (
                     f'Not enough candles in window {fold_index}: '
                     f'TRAIN={train_len}, TEST={len(test_df)}.'
                 )}
 
-            need_train = (not only_last_train) or (fold_index == total_folds)
-
             if need_train:
-                train_df = full_df[train_mask].copy()
                 train_result = self.engine.run_on_dataframe(
                     df=train_df, symbol=symbol, strategy_spec=spec,
                     initial_capital=initial_capital, commission_pct=commission_pct,
                     rules_text=rules,
                     start_date=split['train_start'], end_date=split['train_end'],
+                    cached_records=payload_of(train_df),
                 )
                 if 'error' in train_result:
                     return {'error': f'TRAIN, window {fold_index}: {train_result["error"]}'}
@@ -239,6 +271,7 @@ class BacktestOptimizer:
                 initial_capital=initial_capital, commission_pct=commission_pct,
                 rules_text=rules,
                 start_date=split['test_start'], end_date=split['test_end'],
+                cached_records=payload_of(test_df),
             )
             if 'error' in test_result:
                 return {'error': f'TEST, window {fold_index}: {test_result["error"]}'}
@@ -258,28 +291,26 @@ class BacktestOptimizer:
     def _aggregate_fold_results(fold_results: List[Dict]) -> Dict:
         """
         TEST is aggregated across all windows (they do not overlap).
-        TRAIN is taken ONLY from the last window.
+        TRAIN is taken ONLY from the FIRST window — it is disjoint from
+        every TEST window.
         """
         test_trades_all = []
         test_stats_list = []
-
         for fold in fold_results:
             test_result = fold.get('test_result', {})
             test_trades_all.extend(test_result.get('trades', []))
             test_stats_list.append(test_result.get('stats', {}))
 
-        last_train = fold_results[-1].get('train_result', {})
-        train_trades_all = list(last_train.get('trades', []))
+        first_train = fold_results[0].get('train_result', {})
+        train_trades_all = list(first_train.get('trades', []))
         train_stats = OptimizerScoring.merge_stats(
-            stats_list=[last_train.get('stats', {})],
+            stats_list=[first_train.get('stats', {})],
             trades_all=train_trades_all,
         )
-
         test_stats = OptimizerScoring.merge_stats(
             stats_list=test_stats_list,
             trades_all=test_trades_all,
         )
-
         return {
             'train_stats': train_stats,
             'test_stats': test_stats,
@@ -299,6 +330,8 @@ class BacktestOptimizer:
         final_selection_score: float,
         acceptable: bool,
         window_robustness: Dict,
+        min_test_trades: int = MIN_ACCEPT_TEST_TRADES,
+        min_t_stat: float = MIN_ACCEPT_T_STAT,
     ) -> Dict:
         """Detailed score diagnostics."""
         train_return = float(train_stats.get("return_pct", 0) or 0)
@@ -342,6 +375,8 @@ class BacktestOptimizer:
             "train_expectancy_pct": round(train_expectancy, 6),
             "test_expectancy_pct": round(test_expectancy, 6),
 
+            "test_expectancy_t_stat": OptimizerScoring.expectancy_t_stat(test_trades),
+
             "train_profit_factor": round(train_pf, 6),
             "test_profit_factor": round(test_pf, 6),
 
@@ -377,6 +412,10 @@ class BacktestOptimizer:
             "window_stability_score": float(
                 window_robustness.get("stability_score", 0) or 0
             ),
+            "rejection_reasons": OptimizerScoring.acceptance_reasons(
+                train_stats, test_stats, test_trades,
+                min_test_trades, min_t_stat,
+            ),
         }
 
     def _build_optimization_summary(
@@ -390,6 +429,8 @@ class BacktestOptimizer:
         robust_min_median_window_return_pct: float,
         robust_max_worst_window_return_pct: float,
         robust_min_stability_score: float,
+        anchor_label=None,
+        anchor_score: Optional[float] = None,
     ) -> Dict:
         """Summary for AI."""
         def compact(stats: Dict) -> Dict:
@@ -452,28 +493,31 @@ class BacktestOptimizer:
         score_breakdown["robustness_warnings"] = robustness_assessment.get("warnings", [])
         score_breakdown["robustness_reasons"] = robustness_assessment.get("reasons", [])
 
-        # Collect text descriptions of the last 3 FAILED changes instead of raw JSON
-        rejected_changes = []
-        for h in reversed(history):
-            if not h.get('acceptable') and h.get('changes_summary'):
-                rejected_changes.append(f"[{h.get('iteration')}] {h['changes_summary']}")
-            if len(rejected_changes) >= 3:
-                break
+        # Experiment log instead of a ban list: what changed, which knobs,
+        # and how much the score moved. The anchor is never banned.
+        gradient = build_search_gradient(
+            history, anchor_label=anchor_label, anchor_score=anchor_score
+        )
+        successful_changes, rejected_changes = change_lists(
+            gradient, anchor_label=anchor_label
+        )
 
         return {
             "iteration": iteration,
             "rejected_specs_count": rejected_count,
             "selection_goal": (
                 "Maximize total P&L on TEST (total_pnl_pct) with moderate drawdown. "
-                "Return = expectancy × number of trades: both too few trades and "
-                "negative expectancy are equally failures. A candidate is acceptable "
-                "only if PF>1.1 on TEST, PF>1.0 on TRAIN, expectancy>0 on both, "
-                "and at least 10 trades on TEST. Study iteration_history: continue "
-                "changes that raised selection_score, and do not repeat those that "
-                "worsened it."
+                "Return = expectancy × number of trades. A candidate is acceptable "
+                "only if: TEST trades >= 10; expectancy > 0 on TRAIN and on TEST; "
+                "profit_factor > 1.0 on TRAIN and on TEST; and TEST expectancy is "
+                "statistically significant (t_stat >= 2.0). "
+                "Read diagnostics.rejection_reasons for the exact failed conditions. "
+                "A positive expectancy on a small sample is NOT an edge: raise the "
+                "per-trade edge or the trade count, do not relax required filters."
             ),
             "train_stats": compact(train_stats),
             "test_stats": compact(test_stats),
+            "change_budget": MAX_CHANGES_PER_ITERATION,
             "diagnostics": {
                 "train_minus_test_return_pct": round(
                     float(train_stats.get("return_pct", 0)) - float(test_stats.get("return_pct", 0)), 4
@@ -491,9 +535,13 @@ class BacktestOptimizer:
                 "raw_selection_score": raw_selection_score,
                 "final_selection_score": final_selection_score,
                 "acceptable": acceptable,
+                "test_expectancy_t_stat": self.scoring.expectancy_t_stat(test_trades),
+                "rejection_reasons": score_breakdown.get("rejection_reasons", []),
             },
             "iteration_history": self.summary.compact_history(history),
-            "rejected_changes": rejected_changes,  # <--- NEW FIELD
+            "search_gradient": gradient,
+            "successful_changes": successful_changes,
+            "rejected_changes": rejected_changes,
             "train_trade_summary": self.summary.summarize_trades(train_trades, self.summary.derived),
             "test_trade_summary": self.summary.summarize_trades(test_trades, self.summary.derived),
         }
@@ -538,6 +586,8 @@ class BacktestOptimizer:
         """
 
         self.last_report_path = ""
+        self._split_cache = None
+        self.benchmark = None
         report = OptimizationReport(_ROOT, symbol)
         self.last_report_path = str(report.path)
 
@@ -590,89 +640,21 @@ class BacktestOptimizer:
         )
         if 'error' in prepared:
             return {'error': prepared['error'], 'history': []}
-
         full_df = prepared['df']
         emit(f'Historical data ready: {prepared["candles_count"]} candles.')
 
-        # --- BASELINE: buy&hold over the period (cheap, always) ---
-        from optimization.baselines import buy_and_hold
-        bh = buy_and_hold(full_df)
-        emit(
-            f'BASELINE buy&hold over period: {bh["return_pct"]:+.2f}%, '
-            f'DD={bh["max_drawdown_pct"]:.1f}%.'
-        )
-        report.section("BASELINE / BUY&HOLD", bh)
-
-        # --- PHASE 0: archetype screening (on request, slow) ---
-        if phase0_screen:
-            from optimization.screen_runner import run_screen
-            screen_text, screen_results = run_screen(
-                engine=self.engine,
-                df=full_df,
-                symbol=symbol,
-                commission_pct=commission_pct,
-                initial_capital=initial_capital,
-            )
-            for _line in screen_text.splitlines():
-                emit(_line)
-            report.section("PHASE 0 / ARCHETYPE SCREENING", screen_text)
-
-            # --- Select starting archetype ---
-            # Explicit seed from UI is applied UNCONDITIONALLY: the user
-            # consciously sets the starting point, and it does not have to
-            # beat buy&hold on screening (otherwise the seed would be silently
-            # replaced by the spec from memory).
-            # Auto-selection works only when seed is not set and requires PF > 1.0
-            # and superiority over the baseline.
-            bh_return = float(bh.get("return_pct", 0.0) or 0.0)
-
-            forced_arch = None
-            if seed_archetype:
-                forced_arch = (screen_results.get("by_name") or {}).get(seed_archetype)
-                if forced_arch is None:
-                    emit(
-                        f'PHASE 0: archetype {seed_archetype} not found in screening '
-                        f'results — normal selection.'
-                    )
-
-            best_arch = forced_arch if forced_arch is not None else screen_results.get("overall")
-
-            beats_baseline = (
-                best_arch is not None
-                and best_arch["pf"] > 1.0
-                and best_arch["return_pct"] > bh_return
-            )
-
-            if forced_arch is not None or beats_baseline:
-                emit(
-                    f'PHASE 0: starting from archetype {best_arch["name"]} '
-                    f'(P&L={best_arch["return_pct"]:+.2f}%, PF={best_arch["pf"]:.2f}, '
-                    f'trades={best_arch["trades"]}). AI will improve it.'
-                )
-                current_spec = ensure_engine_defaults(best_arch["spec"])
-                # Re-apply freezing after Phase 0, because ensure_engine_defaults
-                # or screening could lose the flag.
-                if freeze_entries is True:
-                    current_spec["frozen_entries"] = True
-                elif freeze_entries is False:
-                    current_spec.pop("frozen_entries", None)
-                current_rules = f"Starting strategy based on archetype {best_arch['name']}."
-            else:
-                emit(
-                    'PHASE 0: no archetype beat the baseline with PF > 1.0. '
-                    'Using the current strategy from memory.'
-                )
-        # 2. Split into optimization/holdout
+        # 2. Split into optimization/holdout — BEFORE any measurement.
+        #    Phase 0 and buy&hold used to run on full_df, i.e. they saw the
+        #    holdout tail: the seed archetype and its grid parameters were
+        #    picked on data that must stay untouched.
         optimization_df, holdout_df, holdout_meta = self.data_utils.split_optimization_and_holdout(
             full_df,
             holdout_ratio=0.15,
             min_holdout_candles=500,
             min_optimization_candles=3000,
         )
-
         holdout_period = self.data_utils.describe_frame_period(holdout_df)
         optimization_period = self.data_utils.describe_frame_period(optimization_df)
-
         if holdout_meta.get("enabled"):
             emit(
                 f'HOLDOUT reserved: '
@@ -680,17 +662,12 @@ class BacktestOptimizer:
                 f'({holdout_period.get("start")} → {holdout_period.get("end")}).'
             )
         else:
-            emit(
-                f'HOLDOUT disabled: {holdout_meta.get("reason", "unknown")}.'
-            )
-
+            emit(f'HOLDOUT disabled: {holdout_meta.get("reason", "unknown")}.')
         emit(
             f'OPTIMIZATION period: '
             f'{optimization_period.get("start")} → {optimization_period.get("end")}.'
         )
-
         full_df = optimization_df
-
         optimization_start_dt, optimization_end_dt = self.data_utils.get_frame_boundary_datetimes(
             optimization_df,
             fallback_start=start_date,
@@ -707,8 +684,84 @@ class BacktestOptimizer:
         if not splits:
             return {'error': 'Failed to form TRAIN/TEST split.',
                     'history': []}
+        
+        emit(f'Number of split windows: {len(splits)}.')
+
+        # --- SELECTION frame = the whole OPTIMIZATION period ---
+        # Scheme B: Phase 0 and the anchor both select on TRAIN + TEST, so the
+        # seed is chosen on a multi-regime sample. TEST is therefore a TUNING
+        # sample, not proof of edge; the holdout tail is the only out-of-sample
+        # arbiter and stays untouched.
+        # Restricting Phase 0 to TRAIN alone was inconsistent: the anchor still
+        # ranked by TEST, and a single-regime TRAIN produced regime-overfit seeds.
+        from optimization.baselines import buy_and_hold
+        bh = buy_and_hold(full_df)
+        emit(
+            f'BASELINE buy&hold over optimization: {bh["return_pct"]:+.2f}%, '
+            f'DD={bh["max_drawdown_pct"]:.1f}%.'
+        )
+        emit(
+            'SAMPLE ROLES: TRAIN = local-search tuning; '
+            'TEST = selection/validation (NOT out-of-sample); '
+            'HOLDOUT = the only out-of-sample arbiter.'
+        )
+        report.section("BASELINE / BUY&HOLD", bh)
+
+        # --- PHASE 0: screening on the OPTIMIZATION period only ---
+        screen_results: Dict = {}
+        if phase0_screen:
+            from optimization.screen_runner import run_screen
+            screen_text, screen_results = run_screen(
+                engine=self.engine,
+                df=full_df,
+                symbol=symbol,
+                commission_pct=commission_pct,
+                initial_capital=initial_capital,
+            )
+            for _line in screen_text.splitlines():
+                emit(_line)
+            report.section("PHASE 0 / ARCHETYPE SCREENING", screen_text)
+
+        # --- Select starting archetype ---
+        # Explicit seed from UI is applied UNCONDITIONALLY. Auto-selection
+        # works only when seed is not set and requires PF > 1.0 and
+        # superiority over the baseline.
+        bh_return = float(bh.get("return_pct", 0.0) or 0.0)
+        forced_arch = None
+        if seed_archetype:
+            forced_arch = (screen_results.get("by_name") or {}).get(seed_archetype)
+            if forced_arch is None:
+                emit(
+                    f'PHASE 0: archetype {seed_archetype} not found in screening '
+                    f'results — normal selection.'
+                )
+        best_arch = forced_arch if forced_arch is not None else screen_results.get("overall")
+        beats_baseline = (
+            best_arch is not None
+            and best_arch["pf"] > 1.0
+            and best_arch["return_pct"] > bh_return
+        )
+        if forced_arch is not None or beats_baseline:
+            emit(
+                f'PHASE 0: starting from archetype {best_arch["name"]} '
+                f'(P&L={best_arch["return_pct"]:+.2f}%, PF={best_arch["pf"]:.2f}, '
+                f'trades={best_arch["trades"]}). AI will improve it.'
+            )
+            current_spec = ensure_engine_defaults(best_arch["spec"])
+            if freeze_entries is True:
+                current_spec["frozen_entries"] = True
+            elif freeze_entries is False:
+                current_spec.pop("frozen_entries", None)
+            current_rules = f"Starting strategy based on archetype {best_arch['name']}."
+        elif phase0_screen:
+            emit(
+                'PHASE 0: no archetype beat the baseline with PF > 1.0. '
+                'Using the current strategy from memory.'
+            )
+
 
         emit(f'Number of split windows: {len(splits)}.')
+        self._split_cache = SplitFrameCache(full_df)
         for idx, split in enumerate(splits, start=1):
             emit(
                 f'Window {idx}/{len(splits)}: '
@@ -718,12 +771,39 @@ class BacktestOptimizer:
                 f'{split["test_end"].strftime("%Y-%m-%d")}'
             )
 
+        # --- A6 REFERENCE BENCHMARK: one evaluation, same windows/costs ---
+        self.benchmark = evaluate_a6_benchmark(
+            evaluate_func=self._evaluate_spec_on_splits,
+            splits=splits, full_df=full_df, symbol=symbol,
+            initial_capital=initial_capital, commission_pct=commission_pct,
+            robustness=self.robustness,
+        )
+        if self.benchmark.get("enabled"):
+            btr = self.benchmark["test"]
+            emit(
+                f'BENCHMARK {self.benchmark["name"]}: '
+                f'TEST trades={btr["total_trades"]}, '
+                f'Exp={btr["expectancy_pct"]:+.4f}%, '
+                f'PF={btr["profit_factor"]:.2f}, '
+                f'Ret={btr["return_pct"]:+.2f}%, '
+                f'profitable windows={self.benchmark.get("profitable_windows_ratio", 0):.0%}.'
+            )
+        else:
+            emit(f'BENCHMARK skipped: {self.benchmark.get("reason", "unknown")}.')
+        report.section("BENCHMARK / A6_SHORT_MOMENTUM", self.benchmark)
+
         history = []
         best = None
+        anchor = SearchAnchor()
         rejected_fingerprints = set()
         last_changes = 'original spec'
 
-        def record_candidate(label, spec, rules, evaluation, changes):
+        # Lineage: label of the candidate whose spec is the base for the next
+        # one. The gradient must diff against this parent, not the previous
+        # log line — after a rollback the base is the anchor.
+        parent_label = None
+
+        def record_candidate(label, spec, rules, evaluation, changes, parent_label):
             """Evaluates the candidate, writes history/CSV, updates best."""
             nonlocal best
 
@@ -768,6 +848,7 @@ class BacktestOptimizer:
                 final_selection_score=selection_score,
                 acceptable=acceptable,
                 window_robustness=window_robustness,
+                min_test_trades=min_test_trades,
             )
             score_breakdown["robustness_status"] = robustness_assessment.get("status", "unstable")
             score_breakdown["robustness_passed"] = robustness_assessment.get("passed", False)
@@ -808,6 +889,7 @@ class BacktestOptimizer:
                 'window_penalty_reasons': penalty_reasons,
                 'score_breakdown': score_breakdown,
                 'acceptable': acceptable,
+                'parent_iteration': parent_label,
                 'changes_summary': changes,
                 'spec': spec,
                 'rules': rules,
@@ -840,6 +922,11 @@ class BacktestOptimizer:
                 f'Score={selection_score:+.4f}, '
                 f'{"ACCEPTED" if acceptable else "not accepted"}.'
             )
+
+            if not acceptable:
+                reasons = score_breakdown.get("rejection_reasons") or []
+                if reasons:
+                    emit(f'[{label}] REJECTED: ' + ' | '.join(reasons))
 
             if soft_warnings:
                 emit(f'[{label}] SOFT WARNINGS: ' + ' | '.join(soft_warnings))
@@ -887,43 +974,51 @@ class BacktestOptimizer:
                 f'stability={window_robustness.get("stability_score", 0):.3f}'
             )
 
+            candidate_payload = {
+                'iteration': label,
+                'selection_score': selection_score,
+                'spec': spec,
+                'rules': rules,
+                'train_winrate': train_stats.get('win_rate', 0),
+                'test_winrate': test_stats.get('win_rate', 0),
+                'aggregated_train_stats': train_stats,
+                'aggregated_test_stats': test_stats,
+                'train_trades': train_trades_all,
+                'test_trades': test_trades_all,
+                'train_result': evaluation['fold_results'][0]['train_result'],
+                'test_result': evaluation['fold_results'][-1]['test_result'],
+                'fold_results': fold_results,
+                'window_robustness': window_robustness,
+                'window_diagnostics': window_diag,
+                'soft_warnings': soft_warnings,
+                'raw_selection_score': raw_selection_score,
+                'window_stability_penalty': window_penalty,
+                'window_penalty_reasons': penalty_reasons,
+                'acceptable': acceptable,
+                'has_sample': self.scoring.has_sample(test_stats, min_test_trades),
+                'score_breakdown': score_breakdown,
+                'window_robustness_assessment': robustness_assessment,
+                'holdout_summary': None,
+            }
+
+            # SEARCH anchor: best by score, ignoring the acceptance gate.
+            # This is what keeps the base from drifting downhill when no
+            # candidate passes the gate.
+            if anchor.offer(candidate_payload):
+                emit(f'[{label}] New SEARCH ANCHOR by score ({selection_score:+.4f}).')
+
             can_be_best = acceptable
             is_fragile = robustness_assessment.get("fragile", False)
 
             if can_be_best and (best is None or selection_score > best['selection_score']):
-                # If the new candidate is fragile, and the current best is robust, require a noticeable improvement
-                if is_fragile and best is not None:
+                if block_fragile_best_candidate and is_fragile and best is not None:
                     current_robust = best.get("window_robustness_assessment", {}).get("status") == "robust"
                     if current_robust and selection_score < best['selection_score'] * 1.10:
-                        # Fragile must be 10% better to displace robust
                         emit(f'[{label}] Fragile candidate does not displace robust best: needs +10% score.')
                         can_be_best = False
 
             if can_be_best and (best is None or selection_score > best['selection_score']):
-                best = {
-                    'iteration': label,
-                    'selection_score': selection_score,
-                    'spec': spec,
-                    'rules': rules,
-                    'train_winrate': train_stats.get('win_rate', 0),
-                    'test_winrate': test_stats.get('win_rate', 0),
-                    'aggregated_train_stats': train_stats,
-                    'aggregated_test_stats': test_stats,
-                    'train_trades': train_trades_all,
-                    'test_trades': test_trades_all,
-                    'train_result': evaluation['fold_results'][-1]['train_result'],
-                    'test_result': evaluation['fold_results'][-1]['test_result'],
-                    'fold_results': fold_results,
-                    'window_robustness': window_robustness,
-                    'window_diagnostics': window_diag,
-                    'soft_warnings': soft_warnings,
-                    'raw_selection_score': raw_selection_score,
-                    'window_stability_penalty': window_penalty,
-                    'window_penalty_reasons': penalty_reasons,
-                    'score_breakdown': score_breakdown,
-                    'window_robustness_assessment': robustness_assessment,
-                    'holdout_summary': None,
-                }
+                best = candidate_payload
                 emit(f'[{label}] New best candidate by TEST-score.')
 
             return train_stats, test_stats, train_trades_all, test_trades_all, selection_score, fold_results
@@ -949,10 +1044,22 @@ class BacktestOptimizer:
                 selection_score,
                 current_fold_results,
             ) = record_candidate(
-                iteration, current_spec, current_rules, evaluation, last_changes)
+                iteration, current_spec, current_rules, evaluation, last_changes,
+                parent_label)
+            parent_label = iteration
 
             # Local search
-            if local_search_mutations > 0:
+            base_train_pf = float(train_stats.get("profit_factor", 0) or 0)
+            run_local_search = (
+                local_search_mutations > 0
+                and base_train_pf >= LOCAL_SEARCH_MIN_TRAIN_PF
+            )
+            if local_search_mutations > 0 and not run_local_search:
+                emit(
+                    f'Local search skipped: TRAIN PF={base_train_pf:.2f} < '
+                    f'{LOCAL_SEARCH_MIN_TRAIN_PF:.2f} — no edge to polish yet.'
+                )
+            if run_local_search:
                 refined = self.mutations.local_search(
                     spec=current_spec, rules=current_rules, splits=splits,
                     full_df=full_df, symbol=symbol,
@@ -964,6 +1071,7 @@ class BacktestOptimizer:
                     evaluate_func=self._evaluate_spec_on_splits,
                     train_score_func=self.scoring.train_score,
                     spec_fingerprint_func=self._spec_fingerprint,
+                    min_train_trades=LOCAL_SEARCH_MIN_TRAIN_TRADES,
                 )
                 if refined is not None:
                     r_spec, r_eval = refined
@@ -979,9 +1087,11 @@ class BacktestOptimizer:
                         selection_score,
                         current_fold_results,
                     ) = record_candidate(
-                        label, r_spec, current_rules, r_eval, 'Local mutation of numeric parameters.')
+                        label, r_spec, current_rules, r_eval,
+                        'Local mutation of numeric parameters.', iteration)
 
                     current_spec = r_spec
+                    parent_label = label
 
             if iteration >= max_iterations:
                 emit('Optimization iteration limit reached.')
@@ -996,18 +1106,30 @@ class BacktestOptimizer:
             base_test_trades = test_trades_all
             base_fold_results = current_fold_results
 
-            if best is not None:
-                threshold = best['selection_score'] - max(
-                    1.0, abs(best['selection_score']) * 0.3)
-                if selection_score < threshold:
-                    base_spec = best['spec']
-                    base_rules = best['rules']
-                    base_train_stats = best['aggregated_train_stats']
-                    base_test_stats = best['aggregated_test_stats']
-                    base_train_trades = best['train_trades']
-                    base_test_trades = best['test_trades']
-                    base_fold_results = best['fold_results']
-                    emit('Rollback to best spec.')
+            current_has_sample = self.scoring.has_sample(test_stats, min_test_trades)
+            rolled_back = anchor.should_rollback(selection_score, current_has_sample)
+            if rolled_back:
+                base_spec = anchor.payload['spec']
+                parent_label = anchor.label
+                base_rules = anchor.payload['rules']
+                base_train_stats = anchor.payload['aggregated_train_stats']
+                base_test_stats = anchor.payload['aggregated_test_stats']
+                base_train_trades = anchor.payload['train_trades']
+                base_test_trades = anchor.payload['test_trades']
+                base_fold_results = anchor.payload['fold_results']
+                emit(
+                    f'ROLLBACK to anchor {anchor.label} '
+                    f'(score {anchor.score:+.4f}); current {selection_score:+.4f} '
+                    f'is worse by more than {anchor.drop_tolerance():.4f}.'
+                )
+
+            search_feedback = anchor.verdict(
+                current_label=iteration,
+                current_score=selection_score,
+                changes=last_changes,
+                rolled_back=rolled_back,
+                current_has_sample=current_has_sample,
+            )
 
             # AI forms the next spec
             summary = self._build_optimization_summary(
@@ -1025,7 +1147,10 @@ class BacktestOptimizer:
                 robust_min_median_window_return_pct=robust_min_median_window_return_pct,
                 robust_max_worst_window_return_pct=robust_max_worst_window_return_pct,
                 robust_min_stability_score=robust_min_stability_score,
+                anchor_label=anchor.label,
+                anchor_score=anchor.score,
             )
+            summary['search_feedback'] = search_feedback
             emit(f'Iteration {iteration}: AI analyzes results...')
 
             new_spec = None
@@ -1033,11 +1158,12 @@ class BacktestOptimizer:
             new_rules_candidate = base_rules
             max_ai_attempts = 3
 
+            retry_instruction = (
+                "The previous suggestion was invalid or matched an already "
+                "tested one. Make a qualitatively different change."
+            )
             for attempt in range(1, max_ai_attempts + 1):
-                extra_instruction = "" if attempt == 1 else (
-                    "The previous suggestion was invalid or matched an already "
-                    "tested one. Make a qualitatively different change."
-                )
+                extra_instruction = "" if attempt == 1 else retry_instruction
 
                 report.section(
                     f"ITERATION {iteration} / AI INPUT DATA",
@@ -1087,6 +1213,14 @@ class BacktestOptimizer:
                 if "exit_corridor" in base_spec:
                     candidate_spec["exit_corridor"] = base_spec["exit_corridor"]
 
+                violation = budget_violation(
+                    base_spec, candidate_spec, MAX_CHANGES_PER_ITERATION
+                )
+                if violation:
+                    emit(f'Iteration {iteration}: {violation}')
+                    retry_instruction = violation
+                    continue
+
                 if self._spec_fingerprint(candidate_spec) in rejected_fingerprints:
                     continue
 
@@ -1102,7 +1236,7 @@ class BacktestOptimizer:
                 emit('AI did not provide a new spec — applying programmatic mutation.')
                 for _ in range(PROGRAM_MUTATION_ATTEMPTS):
                     candidate = ensure_engine_defaults(
-                        self.mutations.mutate_numeric(base_spec))
+                        self.mutations.mutate_one_knob(base_spec))
                     candidate = self._enforce_frozen_entries(
                         candidate, base_spec)
                     candidate = self._enforce_exit_corridor(
@@ -1128,7 +1262,12 @@ class BacktestOptimizer:
             last_changes = changes_summary
             emit(f'Iteration {iteration}: new spec accepted.')
 
-        # 5. Holdout validation
+        # 5. Holdout validation.
+        #    The anchor is the best candidate BY SCORE and already carries the
+        #    full payload. When nothing passes the acceptance gate we still
+        #    validate it out-of-sample: otherwise the run yields no information
+        #    at all. Deployment stays gated on `best`.
+        final_candidate = best if best is not None else anchor.payload
         holdout_summary = {
             "enabled": False,
             "reason": "not_run",
@@ -1138,51 +1277,47 @@ class BacktestOptimizer:
             "warnings": [],
             "recommendations": [],
         }
-
-        if best is not None and holdout_meta.get("enabled") and len(holdout_df) > 0:
-            emit('Final HOLDOUT validation of the best candidate...')
-
-            holdout_evaluation = self.holdout.evaluate_spec_on_holdout(
-                spec=best["spec"],
-                rules=best["rules"],
-                holdout_df=holdout_df,
-                symbol=symbol,
-                initial_capital=initial_capital,
-                commission_pct=commission_pct,
-            )
-
-            if "error" not in holdout_evaluation:
-                holdout_stats = holdout_evaluation.get("stats", {}) or {}
-                holdout_trades = holdout_evaluation.get("trades", []) or []
-
-                holdout_quality = self.holdout.assess_holdout_quality(holdout_stats)
-
-                holdout_summary = self.holdout.build_holdout_summary(
-                    holdout_stats=holdout_stats,
-                    holdout_trades=holdout_trades,
-                    holdout_quality=holdout_quality,
-                    holdout_meta=holdout_meta,
-                    holdout_period=holdout_period,
-                    profit_concentration_func=self.scoring.profit_concentration,
-                )
-
+        if final_candidate is not None:
+            if holdout_meta.get("enabled") and len(holdout_df) > 0:
                 emit(
-                    f'HOLDOUT: trades={holdout_summary.get("total_trades", 0)}, '
-                    f'P&L={holdout_summary.get("return_pct", 0):+.2f}%, '
-                    f'Status={holdout_summary.get("status", "failed")}.'
+                    f'Final HOLDOUT validation of candidate '
+                    f'{final_candidate["iteration"]} '
+                    f'({"acceptable" if best is not None else "research only"})...'
                 )
-
-                best["holdout_summary"] = holdout_summary
-            else:
-                emit(f'HOLDOUT: error — {holdout_evaluation.get("error")}')
-                best["holdout_summary"] = {
-                    "enabled": True,
-                    "reason": "evaluation_error",
-                    "error": holdout_evaluation.get("error"),
-                    "status": "failed",
-                }
-        elif best is not None:
-            best["holdout_summary"] = holdout_summary
+                holdout_evaluation = self.holdout.evaluate_spec_on_holdout(
+                    spec=final_candidate["spec"],
+                    rules=final_candidate["rules"],
+                    holdout_df=holdout_df,
+                    symbol=symbol,
+                    initial_capital=initial_capital,
+                    commission_pct=commission_pct,
+                )
+                if "error" not in holdout_evaluation:
+                    holdout_stats = holdout_evaluation.get("stats", {}) or {}
+                    holdout_trades = holdout_evaluation.get("trades", []) or []
+                    holdout_quality = self.holdout.assess_holdout_quality(holdout_stats)
+                    holdout_summary = self.holdout.build_holdout_summary(
+                        holdout_stats=holdout_stats,
+                        holdout_trades=holdout_trades,
+                        holdout_quality=holdout_quality,
+                        holdout_meta=holdout_meta,
+                        holdout_period=holdout_period,
+                        profit_concentration_func=self.scoring.profit_concentration,
+                    )
+                    emit(
+                        f'HOLDOUT: trades={holdout_summary.get("total_trades", 0)}, '
+                        f'P&L={holdout_summary.get("return_pct", 0):+.2f}%, '
+                        f'Status={holdout_summary.get("status", "failed")}.'
+                    )
+                else:
+                    emit(f'HOLDOUT: error — {holdout_evaluation.get("error")}')
+                    holdout_summary = {
+                        "enabled": True,
+                        "reason": "evaluation_error",
+                        "error": holdout_evaluation.get("error"),
+                        "status": "failed",
+                    }
+            final_candidate["holdout_summary"] = holdout_summary
 
         # 6. Save the best strategy
         holdout_status = holdout_summary.get("status", "not_run")
@@ -1211,13 +1346,21 @@ class BacktestOptimizer:
                 f'TEST P&L={bt.get("total_pnl_pct", 0):+.2f}%.'
             )
         elif best is None:
-            emit('No strategy passed the requirements.')
+            if final_candidate is None:
+                emit('No candidates were evaluated.')
+            else:
+                emit(
+                    f'No strategy passed the requirements. Research candidate '
+                    f'{final_candidate["iteration"]} '
+                    f'(score {final_candidate["selection_score"]:+.4f}) was '
+                    f'validated on holdout but NOT saved.'
+                )
         elif holdout_is_weak_but_blocked:
             emit('Best strategy not saved: holdout has weak_pass status.')
         elif holdout_blocks_save:
             emit('Best strategy not saved: holdout not passed.')
 
-        report.section("FINAL / BEST CANDIDATE", best)
+        report.section("FINAL / BEST CANDIDATE", final_candidate)
         report.section("FINAL / HOLDOUT", holdout_summary)
         report.section("FINAL / FULL ITERATION HISTORY", history)
         emit(f'Report saved: {report.path}')
@@ -1225,6 +1368,7 @@ class BacktestOptimizer:
         return {
             'history': history,
             'best': best,
+            'final_candidate': final_candidate,
             'splits': splits,
             'walk_forward_folds': walk_forward_folds,
             'train_ratio': train_ratio,

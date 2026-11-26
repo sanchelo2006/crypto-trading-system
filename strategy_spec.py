@@ -492,8 +492,14 @@ def ensure_engine_defaults(spec: Dict) -> Dict:
             block["management"] = {}
         mgmt = block["management"]
         ref_mgmt = ref_side.get("management", {}) or {}
+        # Fill ONLY absent keys. An explicit null is a deliberate choice:
+        # A6 disables breakeven and trailing, because with take=1.5 ATR a
+        # breakeven trigger at 0.75 ATR turns the validated high-hit-rate
+        # profile into a scratch factory. Treating null as "missing"
+        # silently re-enabled breakeven in the Phase 0 seed, the AI path
+        # and local search.
         for key, default_value in ref_mgmt.items():
-            if mgmt.get(key) is None:
+            if key not in mgmt:
                 mgmt[key] = default_value
 
     if not isinstance(merged.get("risk_controls"), dict):

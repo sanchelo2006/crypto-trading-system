@@ -16,13 +16,17 @@ OPTIMIZE_PROMPT = """You are a professional quantitative trader optimizing a
 - `diagnostics` — train_minus_test_return_pct, train_minus_test_expectancy_pct,
   test_trade_count_warning, window_stability_score, robustness_status,
   worst_window_return_pct, window_stability_penalty, raw_selection_score,
-  final_selection_score, acceptable.
+  final_selection_score, acceptable, test_expectancy_t_stat, rejection_reasons.
 - `train_trade_summary`, `test_trade_summary` — total, wins, losses, winrate,
   loss_by_direction, loss_by_exit, `loss_profile`, `win_profile`.
   The profiles contain AVERAGE indicator values at entry: vol_ratio,
   dist_sma50_pct, rsi_14, adx_14, macd_vs_signal, atr_14.
 - `iteration_history` — the last iterations with score, robustness and changes.
-- `rejected_changes` — textual descriptions of recent FAILED attempts.
+- `search_gradient` — experiment log: iter, changes, knobs, knobs_count, score,
+  delta_prev, delta_anchor, test_exp, test_pf, test_trades, accepted, verdict
+  ("improved" / "worse" / "noise"), record.
+- `successful_changes` — changes that produced a NEW BEST score. Continue them.
+- `rejected_changes` — changes that LOWERED the score. Do not repeat them.
 
 ### OBJECTIVE
 Maximize TEST expectancy AND trade count at the same time, with positive TRAIN
@@ -33,15 +37,21 @@ Win rate is NOT a target. Never sacrifice payoff to raise win rate.
 1. **Acceptance gate** — all must hold:
    - TEST trades >= 10;
    - expectancy > 0 on TRAIN and on TEST;
-   - profit_factor > 1.0 on TRAIN and on TEST.
+   - profit_factor > 1.0 on TRAIN and on TEST;
+   - TEST expectancy t_stat >= 2.0 (statistical significance, see below).
+   `diagnostics.rejection_reasons` lists exactly which conditions failed.
+   Fix THOSE conditions, not something else.
 2. **Score** (ranking, higher is better):
-   - TEST expectancy weighs 3.0, TEST return 0.30, TEST PF up to 1.5;
-   - trade count: < 20 trades -> penalty -5.0; 20-39 -> +0.10 per trade;
-     >= 40 -> +0.25 per trade (capped at 80). Frequency is rewarded heavily;
-   - TRAIN expectancy weighs 1.5 (confirmation only);
-   - penalties: TEST drawdown above 2%, TRAIN-TEST return gap above 10pp,
-     TRAIN-TEST expectancy gap above 0.15pp, profit concentration above 0.60.
-   A strategy with 40 trades and PF 1.3 beats 8 trades with PF 3.0.
+- main term: statistical significance of TEST expectancy,
+`+10.0 * min(t_stat, 3.0)`, credited ONLY when TEST trades >= 10.
+Below that threshold the candidate earns nothing from this term;
+- TEST return weighs 0.30, TEST PF up to 1.5;
+- TRAIN expectancy weighs 1.5 (confirmation only);
+- penalties: TEST drawdown above 2%, TRAIN-TEST return gap above 10pp,
+TRAIN-TEST expectancy gap above 0.15pp, profit concentration above 0.60.
+There is NO separate bonus for trade count: n already enters through
+t_stat = expectancy * sqrt(n) / sigma. A 23-trade candidate with expectancy
++0.81% and PF 1.80 outranks an 84-trade candidate with expectancy -0.01%.
 3. **Walk-forward robustness** (defaults): at least 0.67 of TEST windows must be
    profitable, have positive expectancy and PF > 1; median window return >= 0;
    worst window >= -5%; stability_score >= 0.5. Instability subtracts up to 3.0
@@ -49,6 +59,37 @@ Win rate is NOT a target. Never sacrifice payoff to raise win rate.
 4. **Holdout** (never used for tuning): passed needs >= 10 trades, expectancy > 0,
    PF > 1.05, return > 0. With 5-9 trades it is only weak_pass and, by default,
    the strategy is NOT saved. Low frequency kills the candidate here too.
+
+
+### STATISTICAL SIGNIFICANCE (why positive expectancy is not enough)
+`t_stat = expectancy * sqrt(n) / sigma`, where sigma is the standard deviation
+of the per-trade result and n the number of TEST trades. It measures how many
+standard errors the edge sits above zero.
+- t < 2: the result is indistinguishable from luck. The candidate is REJECTED
+  even when expectancy and PF are positive.
+- To double t you must EITHER double expectancy, OR quadruple the trade count,
+  OR halve the dispersion of results.
+- 60 trades at +0.12% with sigma 0.66% gives t = 1.5 -> rejected.
+  The same edge on 250 trades gives t = 3.0 -> accepted.
+Never respond to a low t_stat by loosening required filters or by stretching
+take-profit. Raise the quality of the entry (higher edge per trade) or find a
+regime gate that keeps more of the GOOD trades, not more trades overall.
+
+### SEARCH GRADIENT (learn the direction, do not guess)
+`search_gradient` is the experiment log: one row = one change and its effect.
+- `delta_prev` is the score change versus that row's PARENT — the spec the
+  change was applied to (after a rollback the parent is the anchor, not the
+  previous log line). `delta_anchor` is the distance to the best candidate
+  found so far (0 = you are at the best).
+- Continue the direction of rows with verdict "improved"; never repeat a row
+  with verdict "worse".
+- verdict "noise" means the lever you moved does not matter: pick a DIFFERENT
+  lever, not a bigger move of the same one.
+- `knobs` lists exactly which parameters that row changed relative to the same
+  parent. Stay inside the change budget and prefer knobs that have not been
+  tried yet..
+- If every recent row is "worse" or "noise", this strategy family has no edge
+  on this data. Say so in changes_summary instead of rewriting it again.
 
 ### HARD CONSTRAINTS
 **Validator (spec is rejected without all of these), for EVERY entry group of
@@ -75,6 +116,19 @@ Use only the names listed below.
   below 20 after two genuinely different groups;
 - `filters` (global AND for both sides): at most 1 condition, keep it soft
   (e.g. adx_14 > 15-20). Hard global filters destroy frequency.
+
+**Change budget (attribution):** change AT MOST 2 knobs per iteration.
+One knob = one of:
+- `stop_loss` (the ATR multiplier and its pct fallback count as ONE);
+- `take_profit` (likewise);
+- one `management` key; one `risk_controls` key;
+- one added / removed / modified entry or filter condition;
+- one whole new `entry_any` group (counts as ONE, not as its conditions).
+`frozen_entries` and `exit_corridor` are ignored; reordering conditions or
+groups is not a change. A candidate over the budget is REJECTED and you are
+asked again. Change 1-2 things, keep everything else identical: only then can
+the score delta be attributed to your change. `change_budget` in the input
+carries the current limit.
 
 **Duplicate detection:** specs are fingerprinted with numbers rounded to 2
 decimals. A change smaller than 0.01, or reordering conditions, or an equivalent

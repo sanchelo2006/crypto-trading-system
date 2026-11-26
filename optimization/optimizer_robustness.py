@@ -16,6 +16,27 @@ ROBUST_MIN_MEDIAN_WINDOW_RETURN_PCT = 0.0
 ROBUST_MAX_WORST_WINDOW_RETURN_PCT = -5.0
 ROBUST_MIN_STABILITY_SCORE = 0.5
 
+# Settings store thresholds rounded to 2 decimals: 2/3 is saved as 0.67.
+# With 6 windows 4/6 = 0.6667 < 0.67, so 2/3 was UNREACHABLE and a good
+# candidate could never be "robust". A threshold that is the 2-decimal
+# representation of an exact k/n is treated as that exact fraction.
+RATIO_ROUNDING_TOL = 0.005
+
+
+def _effective_threshold(threshold: float, windows_total: int) -> float:
+    """
+    Snap a rounded threshold to the exact k/n it represents.
+    0.67 with 6 windows -> 4/6. 0.75 with 6 windows stays 0.75
+    (nearest fractions are 0.083 away, far beyond rounding).
+    """
+    if windows_total <= 0:
+        return float(threshold)
+    k = round(float(threshold) * windows_total)
+    exact = k / windows_total
+    if abs(exact - float(threshold)) <= RATIO_ROUNDING_TOL:
+        return exact
+    return float(threshold)
+
 
 class OptimizerRobustness:
     @staticmethod
@@ -214,21 +235,21 @@ class OptimizerRobustness:
         if profitable_ratio < 0.5:
             penalty += 1.0
             reasons.append("too few profitable windows")
-        elif profitable_ratio < 0.67:
+        elif profitable_ratio < 2 / 3:
             penalty += 0.4
             reasons.append("borderline share of profitable windows")
 
         if exp_ratio < 0.5:
             penalty += 0.9
             reasons.append("too few windows with positive expectancy")
-        elif exp_ratio < 0.67:
+        elif exp_ratio < 2 / 3:
             penalty += 0.3
             reasons.append("borderline share of windows with positive expectancy")
 
         if pf_ratio < 0.5:
             penalty += 0.8
             reasons.append("too few windows with PF > 1")
-        elif pf_ratio < 0.67:
+        elif pf_ratio < 2 / 3:
             penalty += 0.3
             reasons.append("borderline share of windows with PF > 1")
 
@@ -281,6 +302,17 @@ class OptimizerRobustness:
         median_return = _f("median_window_return_pct", 0.0)
         worst_return = _f("worst_window_return_pct", 0.0)
         stability_score = _f("stability_score", 0.0)
+
+        # Interpret rounded settings as the exact fractions they stand for.
+        min_profitable_windows_ratio = _effective_threshold(
+            min_profitable_windows_ratio, windows_total
+        )
+        min_positive_expectancy_windows_ratio = _effective_threshold(
+            min_positive_expectancy_windows_ratio, windows_total
+        )
+        min_pf_pass_windows_ratio = _effective_threshold(
+            min_pf_pass_windows_ratio, windows_total
+        )        
 
         warnings = []
         reasons = []

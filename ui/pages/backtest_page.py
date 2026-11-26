@@ -700,10 +700,18 @@ class BacktestPage:
                         f'CSV: {result.get("csv_dir", "")}'
                     )
                 else:
-                    status = (
-                        "Optimization completed, but no strategy with an edge on TRAIN and TEST "
-                        "was found."
-                    )
+                    fc = result.get("final_candidate")
+                    if fc:
+                        ho = result.get("holdout", {}) or {}
+                        status = (
+                            "Optimization completed: no candidate passed the acceptance gate. "
+                            f'Research candidate #{fc.get("iteration", "?")} '
+                            f'(score {fc.get("selection_score", 0):+.4f}) was validated on holdout '
+                            f'(status={ho.get("status", "not_run")}) but NOT saved. '
+                            f'Report: {result.get("report_path", "")}'
+                        )
+                    else:
+                        status = "Optimization completed: no candidates were evaluated."
 
                 with self._ui_update_lock:
                     self._pending_optimization_result = result
@@ -864,11 +872,12 @@ class BacktestPage:
 
     def _render_optimization(self, result: dict):
         history = result.get("history", [])
-        best = result.get("best")
+        deployable = result.get("best") is not None
+        best = result.get("best") or result.get("final_candidate")
         splits = result.get("splits", [])
         walk_forward_folds = result.get("walk_forward_folds", 1)
         train_ratio = result.get("train_ratio", 0.7)
-        holdout = result.get("holdout_summary", result.get("holdout", {})) or {}
+        holdout = result.get("holdout") or {}
 
         def fmt_date(value):
             if hasattr(value, "strftime"):
@@ -980,23 +989,31 @@ class BacktestPage:
                 ui.label("No completed optimization iterations.").classes("text-warning q-mt-md")
 
             if not best:
-                ui.label(
-                    "⚠️ No acceptable strategy variant was found. "
-                    "This is not a program error: none of the tested versions "
-                    "passed the criteria on the TEST data."
-                ).classes("text-warning text-bold q-mt-md")
+                ui.label("⚠️ No candidates were evaluated.").classes(
+                    "text-warning text-bold q-mt-md"
+                )
                 return
+
+            if not deployable:
+                ui.label(
+                    "⚠️ Research candidate only: the acceptance gate was not passed. "
+                    "Holdout below is a diagnostic; the strategy is NOT saved to memory."
+                ).classes("text-warning text-bold q-mt-md")
 
             train_stats = best.get("aggregated_train_stats", {})
             test_stats = best.get("aggregated_test_stats", {})
 
             ui.label(
-                f'🏆 Best iteration: #{best.get("iteration", "?")} | '
+                f'{"🏆 Best" if deployable else "🔬 Research"} iteration: '
+                f'#{best.get("iteration", "?")} | '
                 f'TEST WR={test_stats.get("win_rate", 0):.1f}% | '
                 f'TEST return={test_stats.get("return_pct", 0):+.2f}% | '
                 f'TEST expectancy={test_stats.get("expectancy_pct", 0):+.4f}% | '
                 f'TEST PF={test_stats.get("profit_factor", 0):.2f}'
-            ).classes("text-positive text-bold text-subtitle1 q-mt-md")
+            ).classes(
+                ("text-positive" if deployable else "text-warning")
+                + " text-bold text-subtitle1 q-mt-md"
+            )
 
             robustness_assessment = best.get("window_robustness_assessment", {}) or {}
             if robustness_assessment:

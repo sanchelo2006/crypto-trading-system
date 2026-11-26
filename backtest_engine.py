@@ -36,6 +36,28 @@ from strategy_spec import (
     compute_stop_take,
 )
 
+def _bt_rows(df, cached=None):
+    """
+    Row dicts for the simulation loop.
+
+    `cached` is a payload {"n", "cols", "records"} built once per split by
+    the optimizer's SplitFrameCache and passed EXPLICITLY (DataFrame.attrs
+    is not reliable: reset_index() drops it on some pandas versions).
+
+    Used only when length and column order match exactly; otherwise we
+    recompute, so results are identical to the uncached path.
+    The attrs lookup is kept only as a legacy fallback.
+    """
+    for payload in (cached, df.attrs.get("_bt_cached_records")):
+        if (
+            isinstance(payload, dict)
+            and payload.get("n") == len(df)
+            and payload.get("cols") == tuple(df.columns)
+            and payload.get("records") is not None
+        ):
+            return payload["records"]
+    return df.to_dict("records")
+
 logger = logging.getLogger(__name__)
 
 # Indicators saved at entry time — for subsequent analysis
@@ -72,10 +94,15 @@ class BacktestEngine:
         """
         Runs a backtest of strategy_spec on data loaded from the fetcher.
         """
-        logger.info(f"[{symbol}] Loading candles {start_date} → {end_date}")
-        df = self.fetcher.fetch_ohlcv(symbol, "15", start_date, end_date, category)
-        if df is None or df.empty:
-            return {"error": f"Failed to load 15m candles for {symbol}"}
+        # Backtest reads LOCAL history only (backtest_data/). No download:
+        # a missing period must be reported, not silently fetched for minutes.
+        from data_loader import load_backtest_candles, LocalDataError
+        logger.info(f"[{symbol}] Loading local candles {start_date} → {end_date}")
+        try:
+            df, _meta = load_backtest_candles(symbol, start_date, end_date)
+        except LocalDataError as exc:
+            logger.warning("[%s] %s", symbol, exc)
+            return {"error": str(exc)}
 
         return self.run_on_dataframe(
             df=df,
@@ -100,6 +127,7 @@ class BacktestEngine:
         start_date: Optional[datetime] = None,
         end_date: Optional[datetime] = None,
         slippage_pct: Optional[float] = None,
+        cached_records: Optional[Dict] = None,
     ) -> Dict:
         """
         Runs a backtest on an existing DataFrame.
@@ -132,8 +160,9 @@ class BacktestEngine:
             return {"error": f"Error preparing indicators: {e}"}
 
         trades, equity, capital = self._simulate(
-            df, strategy_spec, initial_capital, commission_pct, slippage_pct
-        )
+                df, strategy_spec, initial_capital, commission_pct, slippage_pct,
+                cached_records=cached_records,
+            )
         stats = self._compute_stats(trades, equity, capital, initial_capital)
 
         stats["risk_controls_enabled"] = bool(
@@ -393,7 +422,9 @@ class BacktestEngine:
     # ------------------------------------------------------------------ #
     # Simulation
     # ------------------------------------------------------------------ #
-    def _simulate(self, df: pd.DataFrame, spec: Dict, initial_capital: float, commission_pct: float, slippage_pct: float = 0.0,):
+    def _simulate(self, df: pd.DataFrame, spec: Dict, initial_capital: float,
+                  commission_pct: float, slippage_pct: float = 0.0,
+                  cached_records: Optional[Dict] = None,):
         long_spec = spec.get("long") or {}
         short_spec = spec.get("short") or {}
         filters = spec.get("filters") or []
@@ -411,7 +442,7 @@ class BacktestEngine:
         cooldown_activations = 0
         skipped_candles_by_cooldown = 0
 
-        records = df.to_dict("records")
+        records = _bt_rows(df, cached_records)
 
         # Relative slippage (0.05% → 0.0005).
         eps = float(slippage_pct or 0.0) / 100.0

@@ -481,12 +481,27 @@ class DeepSeekClient:
             json.dumps(analysis_summary, ensure_ascii=False),
             "",
             "--- GOAL ---",
-            "Maximize TEST P&L (expectancy x number of trades). "
-            "PF > 1.0 on TRAIN and TEST, expectancy > 0 on both. "
-            "Look at 'loss_profile' and 'win_profile' in trade_summary: compare average "
-            "indicators (RSI, ADX, volume) on losing and winning entries. "
-            "If losses happen at low ADX or high RSI, add filters. "
-            "Do not repeat changes from the 'rejected_changes' block."
+            "Raise TEST expectancy until it is STATISTICALLY SIGNIFICANT, and only "
+            "then scale trade frequency. Acceptance requires ALL of: TEST trades >= 10; "
+            "expectancy > 0 on TRAIN and TEST; profit_factor > 1.0 on TRAIN and TEST; "
+            "TEST expectancy t_stat >= 2.0. "
+            "diagnostics.rejection_reasons lists exactly which conditions failed - "
+            "fix THOSE and nothing else.",
+            "",
+            "--- HOW TO USE THE TRADE PROFILES ---",
+            "Compare loss_profile against win_profile in train_trade_summary AND "
+            "test_trade_summary. The filter direction follows the DATA, not a template: "
+            "if losers have HIGHER adx_14 than winners, the gate is adx_14 < threshold; "
+            "if losers have LOWER adx_14, the gate is adx_14 > threshold. The same rule "
+            "applies to rsi_14, vol_ratio and every other feature. "
+            "Mean-reversion setups earn in LOW-ADX chop and are destroyed by a "
+            "'trend only' gate - never raise ADX just because ADX is low. "
+            "Act only when the sign of the win/loss difference is the SAME on TRAIN "
+            "and TEST; a difference that flips sign between them is noise, not a signal.",
+            "",
+            "--- PRIORITY ---",
+            "diagnostics.rejection_reasons is the single source of truth for "
+            "what to fix. Do not repeat the changes listed in rejected_changes.",
         ]
 
         # 2. Instead of raw JSON of rejected specs we pass textual descriptions
