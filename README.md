@@ -1,6 +1,13 @@
-This is a trading system for manual and automated trading on the crypto market. I have prepared a short and a detailed description (2 files: PROJECT_OVERVIEW(SHORT).md and PROJECT_OVERVIEW.md).
-In very brief terms: this system uses AI for consultation and optimization of trading strategies. It features a very good tool — strategy_spec (logic: the AI builds a strategy and converts it into commands that can work without AI). The project is in Russian; if anyone is interested, I can translate it into English.
-Your comments and suggestions are always welcome.
+This is a trading system for manual and automated trading of Bybit linear perpetual futures. It combines a local NiceGUI interface, a deterministic strategy engine, and DeepSeek used for research, strategy generation and diagnostics.
+
+In brief: the AI proposes a strategy as strict JSON (`strategy_spec`), and a deterministic engine executes it without any AI at runtime. Backtesting and optimization run on local historical data and gate every candidate through walk-forward validation and a holdout sample.
+
+Documentation:
+
+- [Short description (English)](<PROJECT_OVERVIEW(SHORT)_ENG.md>) · [Краткое описание (русский)](<PROJECT_OVERVIEW(SHORT)_RUS.md>)
+- [Detailed description (English)](PROJECT_OVERVIEW_ENG.md) · [Подробное описание (русский)](PROJECT_OVERVIEW_RUS.md)
+
+The application UI is English-only. Comments and suggestions are always welcome.
 
 ## ⚠️ Disclaimer
 

@@ -1,81 +1,93 @@
-Crypto Trading System — Short Description
-A Python system for trading Bybit linear perpetuals built on one principle: the LLM proposes, the engine disposes. DeepSeek studies the market and writes a strategy as strict JSON; a deterministic engine is the only thing that ever decides whether a trade happens.
+# Crypto Trading System — Short Description
 
-strategy_spec — the executable contract
-strategy_spec.py is the boundary between reasoning and execution. A spec declares, per side (long / short):
+A local Python/NiceGUI application for trading Bybit linear perpetuals. It follows one rule: **the LLM proposes, the engine disposes**. DeepSeek researches a coin and writes a strategy as strict JSON; a deterministic engine is the only thing that decides whether a trade happens.
 
-entry / entry_any	Lists of AND-groups, OR-combined across groups
-stop_loss_atr_mult / take_profit_atr_mult	ATR-based risk, with % fallbacks
-management	Breakeven trigger, ATR trailing, max hold, optional soft exits (level failure, trend loss, MACD flip)
-filters	Global conditions applied to both sides
-risk_controls	Cooldown after a losing streak / N losses in a window
-Conditions are built from six primitives — compare, cross, range, volume, slope, distance — evaluated against a fixed indicator frame (SMA 20/50, RSI 14, ATR 14, ADX, MACD, Bollinger, daily-reset VWAP, previous-day pivots, plus 1h and 4h layers).
+The configured symbols are XRPUSDT, HYPEUSDT, SOLUSDT, ETHUSDT, DOGEUSDT and ARBUSDT (`config.TRADING_PAIRS`).
 
-Three properties make it machine-executable rather than descriptive:
+## strategy_spec — the executable contract
 
-Validation is opinionated. Every entry group must contain a volume filter, a trend filter, and a level-or-momentum confirmation, plus a stop and a take profit. A spec missing them is rejected and replaced by the default — never silently half-applied.
+`strategy_spec.py` is the boundary between reasoning and execution. Per side (`long` / `short`) a spec declares:
 
-The same evaluator runs everywhere. backtest_engine._entry_signal, trading/signal_detector._check_entry, and the lab simulator share identical semantics. A strategy that backtests with 100 trades produces those same signals live; any drift would invalidate every backtest.
+| Field | Meaning |
+|---|---|
+| `entry` | One AND-group of conditions |
+| `entry_any` | OR-combined AND-groups (takes priority over `entry`) |
+| `stop_loss_atr_mult`, `take_profit_atr_mult` | ATR-based risk, with `stop_loss_pct` / `take_profit_pct` fallbacks |
+| `management` | Breakeven, ATR trailing, max hold, optional soft exits |
+| `filters` | Conditions applied to both sides |
+| `risk_controls` | Cooldown after a losing streak or N losses in a window |
 
-Engine defaults close the gaps. ensure_engine_defaults() fills whatever the model omitted, so a partially-specified spec still executes deterministically rather than crashing.
+Conditions are built from six primitives — `compare`, `cross`, `range`, `volume`, `slope`, `distance` — evaluated against a fixed frame of 15m indicators plus 1h features: SMA, RSI, ATR, ADX, MACD, Bollinger Bands, daily-reset VWAP, previous-day pivots and average volumes. There is no 4h layer.
 
-No LLM is called at execution time. Same spec + same data = same trades, every run.
+Three properties make the spec executable rather than descriptive:
 
-Scenario 1 — Coin initialization: monitoring and signal generation
-Init. ai_client.init_symbol runs up to 5 iterations in which the model may call web_search to research the coin, then is forced to return JSON. The result is not trusted immediately: run_init_with_sanity replays it over the last 60 days of 15m history and checks three diagnostics — trade frequency below 1.5/week, PF < 1.0 with negative expectancy, or over 50% of losses closing within 3 candles. Any trigger sends a specific remediation checklist to revise_init_strategy for up to 2 rounds, keeping the best profit factor. The accepted spec, rules and research are written to data/{SYMBOL}/state.json, is_initialized flips, a new UTC day opens.
+- **Validation is opinionated.** Every entry group must contain a volume filter, a trend filter and a level-or-momentum confirmation, plus a stop and a take profit. A spec that fails is rejected; it is never silently half-applied.
+- **One evaluator everywhere.** Backtest and live signal detection share the same condition semantics. A strategy that produced 100 trades in the backtest produces the same signals live.
+- **Defaults close the gaps.** `ensure_engine_defaults()` fills only absent keys, so a partially specified spec still executes deterministically. An explicit `null` is preserved as a deliberate choice.
 
-Monitoring. data_fetcher assembles three package tiers — morning (wide), intraday (30 candles), intraday-light (2 candles) — plus precomputed market_stats (adaptive ADX threshold, BTC correlation with cache, OI delta, funding, Fear & Greed). The model returns a setup (conditional watch) or a signal (actionable, confidence_pct > 0), each carrying explicit entry and cancellation conditions. AutoMode's loop wakes on every closed 15m candle and uses the light package when a thesis already exists — the token-economy decision.
+No LLM is called at execution time. Same spec + same data = same trades.
 
-Execution path. Signals are advisory to the human; real orders come from trading/, gated by two independent flags (BYBIT_TESTNET for orders, BYBIT_DATA_TESTNET for candles). Live risk logic mirrors the backtest line-for-line: same risk_controls, same taker-fee subtraction, same next-candle signal timing.
+## How the application is used
 
-Scenario 2 — Strategy optimization into coin memory
-Two entry points share one engine: backtest_engine.run_on_dataframe() is the objective function, optimization/backtest_optimizer.py is the search.
+The NiceGUI app is a local web UI. The sidebar contains Summary, Trade journal, Chat, Settings, Backtest, Statistics, Logs and — when `AUTO_TRADING_ENABLED=true` — Auto trading. Each configured coin has its own page with three tabs: **Analysis**, **Rules**, **Day archive**.
 
-Path	Trigger	Character
-Optimization	♻️ Запустить оптимизацию on the Backtest page	Automated, gated, saves to memory
-Laboratory	Lab page + 16 CLI scripts	Manual research, never writes to memory
-The optimizer's cycle:
+A coin's life cycle:
 
-Baseline — buy & hold, so every candidate is measured against simply holding the coin.
+1. **Initialize.** The AI studies the coin (up to 5 iterations; web search is available for the first 3) and returns a `strategy_spec`, research and rules. The result is not trusted blindly: it is replayed on the last 60 days of 15m history. If trade frequency is below 1.5/week, PF < 1.0 with negative expectancy, or more than 50% of losses close within 3 candles, the model receives the diagnostics and revises — up to two rounds, keeping the best profit factor. The accepted spec is stored in `data/{SYMBOL}/state.json`.
+2. **Monitor.** Morning, intraday and intraday-light data packages are sent to the model, which returns a setup (conditional watch) or a signal (`confidence_pct > 0`). Auto mode wakes on each closed 15m candle, uses the morning package once per UTC day and switches to the light package when a setup or an open position already exists.
+3. **Trade.** AI output is advisory. Real orders come only from `trading/`, gated by two independent flags: `BYBIT_TESTNET` for orders and `BYBIT_DATA_TESTNET` for market data.
 
-Phase 0 (optional) — screens 10 hardcoded archetypes (6 trend/momentum, 4 mean-reversion), each with 2–3 tunable knobs. Structure is fixed deliberately: the idea can't be rewritten, only its risk fitted to volatility.
+## Backtesting and optimization
 
-Data once — full history fetched, indicators computed once, then sliced for every fold of every iteration. Parquet cache is only trusted for closed past periods.
+Backtests and optimization read **local history only** from `backtest_data/{SYMBOL}/{SYMBOL}_15m_YYYY.csv` (comma or tab separated; `datetime_utc` or `timestamp`). Nothing is downloaded: if the period is not covered, the run fails with `LocalDataError` — “OHLCV not enough - download first!”.
 
-Splits — last 15% reserved as holdout (min 500 candles) that iteration never sees; the rest divided into N walk-forward folds with expanding TRAIN and sequential TEST windows.
+Execution model: a signal on the close of bar *i* is filled at the open of *i+1*; ATR for SL/TP comes from the signal candle; only the first take-profit value is used; default commission is 0.055% per side; slippage is 0.05% against the trade on entry and on all market exits except the artificial `end_of_period` close. No new entry is opened on the exit candle, and management changes become active on the next candle.
 
-Per iteration — evaluate → aggregate → score (test expectancy/PF/return weighted above train, minus drawdown, train-test divergence and profit-concentration penalties, plus a trade-count bonus that punishes fewer than 20 trades with −5.0) → acceptable flag (≥10 test trades, positive expectancy both splits, PF > 1 both) → window robustness (≥2/3 of windows profitable, positive-expectancy and PF-passing; worst ≥ −5%; stability ≥ 0.5) → soft penalty → 30 local numeric mutations → rollback to best if the score regressed → AI proposal (3 attempts, validated, engine controls inherited, frozen_entries and exit_corridor enforced rather than requested, fingerprint-deduplicated) → 20 programmatic mutations as fallback.
+Optimization splits the period into:
 
-Holdout gate — passed needs ≥10 trades, expectancy > 0, PF > 1.05, positive return; 5–9 trades is weak_pass and blocks saving unless the operator explicitly allowed it; failed blocks outright.
+- **TRAIN** — tuning;
+- **TEST** — selection and validation, not out-of-sample;
+- **HOLDOUT** — the last 15% (minimum 500 candles), never seen during the search, the only out-of-sample arbiter.
 
-Save gate — only a winner that cleared all six gates is written into state.json and trading_rules.md. Otherwise the coin keeps its old spec.
+The minimum optimization period is 3000 candles. The default UI run uses a 70% initial TRAIN share and 6 walk-forward TEST windows with an expanding TRAIN.
 
-Every iteration is streamed to a text report and per-iteration CSVs, so a crash mid-run leaves usable diagnostics.
+A candidate is **acceptable** only with at least 10 TEST trades, positive expectancy on TRAIN and TEST, PF > 1.0 on both, and a TEST expectancy t-statistic of at least 2.0. Robustness adds window requirements (default: 67% of windows profitable, with positive expectancy and PF > 1; median window return ≥ 0; worst window ≥ −5%; stability ≥ 0.5), and a fragile candidate is blocked from becoming “best”.
 
-Scenario 3 — Laboratory
-The research workshop, where nothing reaches production because it looked good on one chart.
+The search combines AI proposals (up to 3 per iteration, validated and deduplicated), 8 single-knob local mutations on TRAIN, and a fallback of 20 programmatic mutations. An anchor keeps the best candidate by score and rolls back when the score regresses. Before saving, the winner must clear the holdout gate: at least 10 trades, expectancy > 0, PF > 1.05 and positive return. 5–9 trades is `weak_pass` and blocks saving unless the operator explicitly allows it. Only a winner that clears every gate is written to `state.json` and `trading_rules.md`.
 
-UI Lab page — portfolio simulation. Pick strategies from an 8-entry registry (m2s2_vol2.0, act_short, climax_bull, …), assign capital share / position size / leverage per symbol, set shared SL/TP/hold, run. Each symbol simulates independently; the portfolio curve is the sum of per-symbol capital. Outputs per-symbol metrics (exp_mean exposed separately as signal quality before sizing), year-by-year breakdown, an ECharts equity curve, and a full text report with a trade-by-trade log in research/lab_runs/.
+Phase 0 screening of the A1–A6 and R1–R4 archetypes never saves anything. It compares each archetype with buy & hold and, if one beats the baseline with PF > 1.0, uses it as the starting point for the search; an explicit seed archetype selected in the UI overrides this.
 
-CLI labs — 16 scripts sharing impulse_lab._simulate_fixed:
+Reports: an XLSX file per backtest in `data/backtests/`, a text report in `optimization_reports/`, and per-iteration CSVs in the folder selected on the Backtest page (default `data/backtests/`).
 
-Discovery: impulse_lab (40+ engineered features, an oracle labelling "real" impulses, 20+ candidate signals), swing_lab (1h/4h), positioning (fund_z, oi_d4, ls_z via merge_asof with MAX_AGE staleness checks — no lookahead).
+## Auto trading
 
-Exit tuning: exit_lab freezes the entry and varies only exits across 145 combinations; swing_exit_lab tests 480 on 4H with a train/test buffer.
+Each symbol runs in its own daemon thread on 15m candles with at most one position. New entries are market orders; the exchange taker fee is applied. Risk limits are per symbol: a daily loss limit closes positions and stops trading until the next day; a monthly loss limit pauses trading, runs an optimization over the configured window, and automatically resumes.
 
-Strategy families: grid feasibility → grid simulation with ER hysteresis regime switching; funding arbitrage in three generations (ideal → OU basis risk with Monte Carlo → reload timing around payment); pairs arbitrage with Engle-Granger cointegration and walk-forward z-score trading.
+State lives in `data/auto_trading/`; `active_traders.json` restores running traders after a restart. Network errors are retried with exponential backoff and never stop a trader; 60 consecutive non-network errors do.
 
-Portfolio & stress: three-signal combination tested at 0.0 → 0.10% slippage, optimal-trio search over 20 combinations of 6 alts, standalone slippage stress with and without exit variation.
+Auto mode and auto trading are different things. Auto mode is an AI consultant: it stores setups and signals but never places orders. Auto trading is rule-based: it executes the stored `strategy_spec`.
 
-The traceability rule. Lab findings are not folklore — they become production constants. m2s2_vol2.0 became the A6_SHORT_MOMENTUM archetype. The exit optimum sl=2.0 / tp=1.5 / hold=8 became A6's exit_corridor ([1.8, 2.2] / [1.3, 1.7] / [6, 12]). The finding that trailing and breakeven hurt that signal is why the optimizer force-nulls them. low_32, high_32, drop_2_atr and activity moved from lab features into the production indicator frame. When a strategy starts failing live, the traceback runs archetype → lab iteration → re-run with new data.
+## Journal, statistics, logs
 
-Design invariants across all three
-Zero lookahead — signals on the close of bar *i*, fills at the open of *i+1*; every rolling indicator shifted; pivots from yesterday's OHLC; hourly features merged without dragging the 15m close along.
+- Manual trades are appended to `data/{SYMBOL}/trade_journal.csv`; the Trade journal page merges them with auto-trading trades.
+- Auto trading writes weekly ISO files: `{SYMBOL}_trades_YYYY_Www.csv`, plus events, SL updates and optimization logs.
+- Statistics builds a P&L and capital chart from the auto-trading trade logs and the manual journals.
+- The Logs page has three tabs: App Logs, Auto-trading Logs, Optimization Reports.
 
-Honest costs — 0.055% commission per side, 0.05% slippage against the trade on entry and on SL/TP fills, deliberately none on soft exits (they execute at an observed close).
+## Design invariants
 
-Deterministic replay — the engine is pure pandas over a DataFrame it already holds; identical inputs give identical trades.
+- **Zero lookahead** — signals on closed bars, fills on the next open, all rolling indicators shifted, pivots from the previous day.
+- **Honest costs** — commission and slippage are charged where the live trader would pay them.
+- **Deterministic replay** — the engine is pure pandas over a DataFrame it already holds.
+- **Diagnosable trades** — every trade carries `entry_reasons` (per-condition pass/fail with actual values) and `entry_snapshot`.
+- **Reasoning never touches money** — the chat can write rules and drafts, the analysis pipeline can raise confidence, and only `trading/` can place an order.
 
-Diagnosable trades — every trade carries entry_reasons (per-condition pass/fail with actual values) and entry_snapshot (RSI, ADX, ATR, pivots at entry), which is exactly the data the optimizer consumes.
+## Requirements and start
 
-Reasoning never touches money — the chat can write rules and sketches (confidence_pct = 0), the analysis pipeline can raise confidence, and only trading/ can place an order.
+Python 3.10+, TA-Lib and the packages in `requirements.txt`. Copy `.env.example` to `.env` and set `DEEPSEEK_API_KEY`; Bybit keys are optional for public data but required for orders. Provide local CSVs in `backtest_data/` before running backtests or optimization. Start with:
+
+```
+python nicegui_app.py
+```
+
+The UI is English-only and serves on the first free port from 8081; it binds to `0.0.0.0`, so do not expose it to untrusted networks.
