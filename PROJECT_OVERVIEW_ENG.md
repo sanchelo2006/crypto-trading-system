@@ -1,6 +1,6 @@
 # Crypto Trading System — Detailed Description
 
-This document describes the **current working tree** of the project (verified on 27 November 2026, including uncommitted changes). It replaces the earlier description built around a separate research laboratory: the current code has no Lab page, no CLI research package and no 4h indicator layer. Backtesting and optimization are the only strategy-search paths, and they run entirely on local historical data.
+This document describes the **current working tree** of the project (verified on 29 November 2026, including uncommitted changes). It replaces the earlier description built around a separate research laboratory: the current code has no Lab page, no CLI research package and no 4h series in the strategy DSL. Backtesting and optimization are the only strategy-search paths, and they run entirely on local historical data.
 
 ---
 
@@ -29,7 +29,7 @@ Supporting layers: `data_fetcher.py` / `data_loader.py` / `indicators.py` for ma
 ### What is not in the current tree
 
 - No `research/` package, no Lab page, no 16 CLI research scripts and no 8-strategy registry. These were removed; the optimizer is the only automated search path.
-- No 4h indicators. The strategy frame is 15m plus 1h features only.
+- No strategy-visible 4h indicators. The strategy frame is 15m plus 1h features only; the backtest engine computes a few 4h columns internally, but they are not in `AVAILABLE_SERIES` and live trading does not compute them.
 - No runtime language selector. The UI is English-only; documentation exists in English and Russian.
 - No multi-user support or authentication. The UI binds to `0.0.0.0` and must not be exposed to untrusted networks.
 
@@ -80,7 +80,7 @@ python nicegui_app.py
 
 The app initializes services, creates the NiceGUI pages, scans ports from 8081 for a free one and serves the UI locally. On startup a one-shot timer restores auto traders recorded in `data/auto_trading/active_traders.json`.
 
-Top-level `check.py` and `help.txt` are local scratch/audit files excluded by `.gitignore`; they are not part of the application.
+Top-level `check.py` and `help.txt` are local scratch/audit files listed in `.gitignore`; they are not part of the application.
 
 ---
 
@@ -121,7 +121,7 @@ The header shows the symbol, the adaptive ADX threshold from the last package, a
 
 - **Initialize** — visible until the coin is initialized;
 - **Auto mode** — start/stop the AI consultation loop;
-- **Refresh** and **Clear** (delete the coin's data);
+- **Refresh** and **Clear** (delete the coin's data, keeping the journal);
 - **Morning package**, **Intraday package**;
 - **Close day**, **Open day**.
 
@@ -209,7 +209,7 @@ All series are computed on 15m candles, with a parallel 1h frame merged without 
 - average volume 20 and 96;
 - 1h versions of SMA 20/50, RSI 14, ATR 14, Bollinger, MACD, ADX, VWAP, pivots and average volumes.
 
-1h features are merged with `merge_asof` so a 15m candle only sees the last **closed** 1h candle. There is no 4h layer.
+1h features are merged with `merge_asof` so a 15m candle only sees the last **closed** 1h candle. The backtest engine also forward-fills a few 4h columns (4h volume, average volume, ATR, velocity and close position), but they are not exposed in `AVAILABLE_SERIES`; strategies and live trading use the 15m + 1h frame only.
 
 ### 4.5 Validation
 
@@ -302,7 +302,7 @@ If the sanity backtest cannot run (no fetcher, insufficient history, network err
 | Package | Candles | Extras |
 |---|---|---|
 | **Morning** | up to 64×15m and 15×1h (config defaults), `morning_days_back` days of fundamentals | Orderbook, recent trades, funding/OI/long-short, Fear & Greed, news, market stats, volume profile, key events |
-| **Intraday** | 30–50×15m (setting), 15×1h | Fundamentals for the window, orderbook, trades, news, indicators, market stats |
+| **Intraday** | up to 30×15m (hard cap; the `intraday_candles_count` setting defaults to 50 and widens the fetch window), 15×1h | Fundamentals for the window, orderbook, trades, news, indicators, market stats |
 | **Intraday-light** | 2×15m, 2×1h | Minimal context for an existing thesis |
 
 `market_stats` contains an adaptive ADX threshold (percentile-based for the symbol), 24h BTC correlation (cached), open-interest delta, funding rate, long/short ratio and Fear & Greed when available.
@@ -394,7 +394,7 @@ At the end of the data, any open position is closed at the last close with reaso
 ### 7.6 Reports
 
 - The Backtest page renders a stats table, risk-control info and the full trade list.
-- `export_backtest_to_xlsx()` writes `{SYMBOL}_backtest_{start}_{end}.xlsx` with Stats and Trades sheets to the selected folder (default `data/backtests/`).
+- `export_backtest_to_xlsx()` writes `{SYMBOL}_backtest_{start}_{end}.xlsx` with Statistics and Trades sheets to the selected folder (default `data/backtests/`).
 
 ---
 
@@ -548,7 +548,7 @@ The sum of capital shares across selected coins must not exceed 100%. Before sta
 ### 9.3 Main loop
 
 - Timeframe: 15m. History is reloaded once per closed candle, with a 5-second delay after the boundary so Bybit has published the candle. Between boundaries the cached indicator frame is reused.
-- On each closed candle: detect signals with `SignalDetector` (same evaluator as the backtest), then manage open positions.
+- On each closed candle: manage open positions, then detect signals with `SignalDetector` (same evaluator as the backtest).
 - New entries are **market orders**; the backtest fills at the next open, and a post-only limit would change both the fill price and which trades exist. Legacy pending limit orders are still monitored for backward compatibility, but new entries do not create them.
 - Exchange TP/SL is set immediately after the fill. If protection fails, the position is logged as `TPSL_FAILED` and the user is warned.
 - Position size = allocated capital × position-size %; quantity is computed with the configured leverage and exchange filters.
@@ -559,7 +559,7 @@ The sum of capital shares across selected coins must not exceed 100%. Before sta
 
 `RiskManager` tracks realized daily and monthly P&L plus unrealized P&L for the daily check, all as a percentage of current coin capital.
 
-- **Daily loss limit** — closes all positions and stops the trader until the next day.
+- **Daily loss limit** — closes all positions and stops the trader; it does not resume automatically and must be restarted manually.
 - **Monthly loss limit** — pauses trading, runs an optimization over the configured window with the configured iterations and folds, logs the result, and automatically resumes. If no new strategy passes the gates, trading resumes with the old one.
 - Day and month rollovers reset the corresponding counters and flags.
 - `risk_controls` (loss streak / N losses in a window) pause new entries independently of the daily/monthly limits.
@@ -745,7 +745,7 @@ pytest
 6. **Auto mode and auto trading are exclusive per coin.** Both can run on different coins, but not on the same one.
 7. **One position per symbol, market entries.** There is no hedging, grid or partial TP ladder in live trading.
 8. **UI is local and unauthenticated.** Do not bind it to a public interface without adding authentication and TLS.
-9. **No 4h layer.** Any description mentioning 4h indicators or a research lab refers to removed code.
+9. **No strategy-visible 4h layer.** The backtest engine computes a few 4h columns internally, but they are not in `AVAILABLE_SERIES`; any description mentioning usable 4h indicators or a research lab refers to removed code.
 10. **English UI only.** Documentation is maintained in English and Russian; the application itself has no language switch.
 
 ---

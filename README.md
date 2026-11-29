@@ -1,6 +1,6 @@
 This is a trading system for manual and automated trading of Bybit linear perpetual futures. It combines a local NiceGUI interface, a deterministic strategy engine, and DeepSeek used for research, strategy generation and diagnostics.
 
-In brief: the AI proposes a strategy as strict JSON (`strategy_spec`), and a deterministic engine executes it without any AI at runtime. Backtesting and optimization run on local historical data and gate every candidate through walk-forward validation and a holdout sample.
+In brief: the AI proposes a strategy as strict JSON (`strategy_spec`), and a deterministic engine executes it without any AI at runtime. Backtesting and optimization run on local historical data; candidates are screened with walk-forward validation, and the best candidate is checked against a holdout sample.
 
 Documentation:
 

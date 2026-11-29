@@ -17,7 +17,7 @@ The configured symbols are XRPUSDT, HYPEUSDT, SOLUSDT, ETHUSDT, DOGEUSDT and ARB
 | `filters` | Conditions applied to both sides |
 | `risk_controls` | Cooldown after a losing streak or N losses in a window |
 
-Conditions are built from six primitives — `compare`, `cross`, `range`, `volume`, `slope`, `distance` — evaluated against a fixed frame of 15m indicators plus 1h features: SMA, RSI, ATR, ADX, MACD, Bollinger Bands, daily-reset VWAP, previous-day pivots and average volumes. There is no 4h layer.
+Conditions are built from six primitives — `compare`, `cross`, `range`, `volume`, `slope`, `distance` — evaluated against a fixed frame of 15m indicators plus 1h features: SMA, RSI, ATR, ADX, MACD, Bollinger Bands, daily-reset VWAP, previous-day pivots and average volumes. The backtest engine also computes a few 4h columns internally, but they are not exposed in `AVAILABLE_SERIES`, so strategies cannot reference them.
 
 Three properties make the spec executable rather than descriptive:
 
@@ -61,7 +61,7 @@ Reports: an XLSX file per backtest in `data/backtests/`, a text report in `optim
 
 ## Auto trading
 
-Each symbol runs in its own daemon thread on 15m candles with at most one position. New entries are market orders; the exchange taker fee is applied. Risk limits are per symbol: a daily loss limit closes positions and stops trading until the next day; a monthly loss limit pauses trading, runs an optimization over the configured window, and automatically resumes.
+Each symbol runs in its own daemon thread on 15m candles with at most one position. New entries are market orders; the exchange taker fee is applied. Risk limits are per symbol: a daily loss limit closes positions and stops the trader until it is restarted manually; a monthly loss limit pauses trading, runs an optimization over the configured window, and automatically resumes.
 
 State lives in `data/auto_trading/`; `active_traders.json` restores running traders after a restart. Network errors are retried with exponential backoff and never stop a trader; 60 consecutive non-network errors do.
 
