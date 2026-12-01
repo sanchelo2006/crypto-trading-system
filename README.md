@@ -1,4 +1,7 @@
 This is a trading system for manual and automated trading of Bybit linear perpetual futures. It combines a local NiceGUI interface, a deterministic strategy engine, and DeepSeek used for research, strategy generation and diagnostics.
+| coin page | backtest | autotrading |
+| :---: | :---: | :---: |
+| ![coin page](assets/crypto_1.jpg) | ![backtest](assets/crypto_2.jpg) | ![autotrading](assets/crypto_3.jpg) |
 
 In brief: the AI proposes a strategy as strict JSON (`strategy_spec`), and a deterministic engine executes it without any AI at runtime. Backtesting and optimization run on local historical data; candidates are screened with walk-forward validation, and the best candidate is checked against a holdout sample.
 
